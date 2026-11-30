@@ -68,6 +68,9 @@ def start() -> None:
     # analysts' ratings: its own thread, since a pass over every followed stock takes a minute or more
     from . import analysts
     analysts.start()
+    # institutions and well-known investors: its own thread too (a first load reads ~1,500 SEC filings)
+    from . import institutions
+    institutions.start()
     # cases against adding left queued or running by a restart
     from . import devils_advocate
     devils_advocate.resume()

@@ -346,6 +346,9 @@ MARKETS_ENABLED = os.getenv("MARKETS_ENABLED", "").strip() == "1"
 if MARKETS_ENABLED:
     from markets.api import router as markets_router
     app.include_router(markets_router)
+    # Institutions and well-known investors (13F, 13D/G, Form 4, short interest, news), its own router
+    from markets.institutions_api import router as institutions_router
+    app.include_router(institutions_router)
 
 
 @app.get("/health")
