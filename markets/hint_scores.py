@@ -54,8 +54,8 @@ _lock = threading.Lock()
 _state: Dict[str, Any] = {"probed_day": None, "scored_at": 0.0}
 
 
-def _conn(path: Optional[Path] = None) -> sqlite3.Connection:
-    return connect_db(path, schema_tag="hint_scores", schema_fn=lambda c: c.executescript(SCHEMA))
+def _conn(path: Optional[Path] = None, *, immediate: bool = False) -> sqlite3.Connection:
+    return connect_db(path, immediate=immediate, schema_tag="hint_scores", schema_fn=lambda c: c.executescript(SCHEMA))
 
 
 def record(kind: str, symbol: str, day: str, held: bool, ref_price: Optional[float], codes: List[str],
@@ -197,8 +197,8 @@ def record_probe(day: str, results: List[Dict[str, Any]], path: Optional[Path] =
 
 # ------------------------------------------------------------------ scoring
 
-def _closes(chart_fn: Callable[..., Dict[str, Any]], symbol: str) -> Dict[str, Any]:
-    candles = [c for c in (chart_fn(symbol, "1y", None) or {}).get("candles") or [] if not c.get("partial") and c.get("close")]
+def _closes(chart_fn: Callable[..., Dict[str, Any]], symbol: str, path: Optional[Path] = None) -> Dict[str, Any]:
+    candles = [c for c in (chart_fn(symbol, "1y", path) or {}).get("candles") or [] if not c.get("partial") and c.get("close")]
     days = [str(c["time"]) for c in candles]
     return {"days": days, "close": [float(c["close"]) for c in candles], "at": {d: i for i, d in enumerate(days)}}
 
@@ -209,36 +209,50 @@ def score_due(path: Optional[Path] = None, chart_fn: Optional[Callable[..., Dict
     chart_fn = chart_fn or pf.get_chart
     conn = _conn(path)
     try:
-        rows = conn.execute("SELECT * FROM hint_log WHERE r60 IS NULL ORDER BY day").fetchall()
-        if not rows:
-            return 0
-        spy = _closes(chart_fn, "SPY")
-        cache: Dict[str, Dict[str, Any]] = {}
-        written = 0
-        for row in rows:
-            sym = row["symbol"]
-            if sym not in cache:
-                try:
-                    cache[sym] = _closes(chart_fn, sym)
-                except Exception:  # noqa: BLE001 - a stock without bars stays unscored
-                    cache[sym] = {"days": [], "close": [], "at": {}}
-            s = cache[sym]
-            i, j = s["at"].get(row["day"]), spy["at"].get(row["day"])
-            if i is None or j is None:
+        rows = [dict(r) for r in conn.execute("SELECT * FROM hint_log WHERE r60 IS NULL ORDER BY day").fetchall()]
+    finally:
+        conn.close()
+    if not rows:
+        return 0
+
+    spy = _closes(chart_fn, "SPY", path)
+    cache: Dict[str, Dict[str, Any]] = {}
+    updates: List[tuple[Dict[str, float], int]] = []
+    for row in rows:
+        sym = row["symbol"]
+        if sym not in cache:
+            try:
+                cache[sym] = _closes(chart_fn, sym, path)
+            except Exception:  # noqa: BLE001 - a stock without bars stays unscored
+                cache[sym] = {"days": [], "close": [], "at": {}}
+        s = cache[sym]
+        i, j = s["at"].get(row["day"]), spy["at"].get(row["day"])
+        if i is None or j is None:
+            continue
+        sets: Dict[str, float] = {}
+        for h in HORIZONS:
+            if row[f"r{h}"] is not None or i + h >= len(s["close"]) or j + h >= len(spy["close"]):
                 continue
-            sets = {}
-            for h in HORIZONS:
-                if row[f"r{h}"] is not None or i + h >= len(s["close"]) or j + h >= len(spy["close"]):
-                    continue
-                r = (s["close"][i + h] / s["close"][i] - 1) * 100
-                m = (spy["close"][j + h] / spy["close"][j] - 1) * 100
-                sets[f"r{h}"], sets[f"x{h}"] = round(r, 3), round(r - m, 3)
-            if sets:
-                conn.execute(f"UPDATE hint_log SET {', '.join(f'{k} = ?' for k in sets)}, scored_at = ? WHERE id = ?",
-                             (*sets.values(), datetime.now(NY).isoformat(timespec="seconds"), row["id"]))
-                written += len(sets)
-        conn.commit()
-        return written
+            r = (s["close"][i + h] / s["close"][i] - 1) * 100
+            m = (spy["close"][j + h] / spy["close"][j] - 1) * 100
+            sets[f"r{h}"], sets[f"x{h}"] = round(r, 3), round(r - m, 3)
+        if sets:
+            updates.append((sets, row["id"]))
+    if not updates:
+        return 0
+
+    conn = _conn(path, immediate=True)
+    try:
+        scored_at = datetime.now(NY).isoformat(timespec="seconds")
+        for sets, row_id in updates:
+            conn.execute(f"UPDATE hint_log SET {', '.join(f'{k} = ?' for k in sets)}, scored_at = ? WHERE id = ?",
+                         (*sets.values(), scored_at, row_id))
+        conn.execute("COMMIT")
+        return sum(len(sets) for sets, _ in updates)
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
     finally:
         conn.close()
 

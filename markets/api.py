@@ -91,6 +91,30 @@ def portfolio_news_linkage(force: str = ""):
         return _error(e, 500)
 
 
+@router.get("/portfolio/news-linkage/history")
+def portfolio_news_linkage_history(
+    symbol: str = "",
+    limit: int = 30,
+    include_neutral: str = "1",
+    min_confidence: str = "",
+):
+    """Recent scored/stored news-linkage judgments, optionally filtered by symbol, direction, and confidence."""
+    from . import news_linkage
+    try:
+        keep_neutral = include_neutral.strip().lower() not in ("0", "false", "no")
+        return {
+            "status": "success",
+            **news_linkage.history(
+                symbol=symbol or None,
+                limit=limit,
+                include_neutral=keep_neutral,
+                min_confidence=min_confidence or None,
+            ),
+        }
+    except Exception as e:  # noqa: BLE001
+        return _error(e, 500)
+
+
 @router.get("/portfolio/devils-advocate")
 def portfolio_devils_advocate():
     """The newest case against adding per stock (Q.17.1), from the last few days, with the page's words."""

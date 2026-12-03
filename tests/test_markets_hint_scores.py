@@ -78,6 +78,45 @@ class HintScoresTest(unittest.TestCase):
         own = hint_scores.summary(self.db)["groups"]["add_block:size"]["horizons"]["5"]["own"]
         self.assertEqual((own["rose"], own["gain_missed"], own["net"]), (1, 10.0, -10.0))
 
+    def test_score_due_no_self_deadlock_when_chart_fn_writes_same_db(self):
+        import sqlite3
+        hint_scores.record("add_block", "AAA", "2026-01-01", True, 100.0, ["falling"], path=self.db)
+        hint_scores.record("add_block", "BBB", "2026-01-01", False, 50.0, ["size"], path=self.db)
+        series = {
+            "SPY": [400.0, 400, 400, 400, 400, 404.0],
+            "AAA": [100.0, 99, 98, 97, 96, 90.0],
+            "BBB": [50.0, 50, 50, 50, 50, 55.0],
+        }
+
+        def chart_that_writes_same_db(symbol, rng, path=None):
+            c = sqlite3.connect(str(path or self.db), timeout=0.5)
+            try:
+                c.execute(
+                    "CREATE TABLE IF NOT EXISTS charts ("
+                    "symbol TEXT NOT NULL, range TEXT NOT NULL, data TEXT NOT NULL, fetched_at REAL NOT NULL, "
+                    "PRIMARY KEY (symbol, range))"
+                )
+                c.execute(
+                    "INSERT INTO charts(symbol, range, data, fetched_at) VALUES (?, ?, ?, ?) "
+                    "ON CONFLICT(symbol, range) DO UPDATE SET data=excluded.data, fetched_at=excluded.fetched_at",
+                    (symbol, rng, "{}", 1.0),
+                )
+                c.commit()
+            finally:
+                c.close()
+            cs = series[symbol]
+            return {"candles": [{"time": f"2026-01-{i + 1:02d}", "close": v, "high": v, "low": v, "open": v}
+                                for i, v in enumerate(cs)]}
+
+        written = hint_scores.score_due(self.db, chart_that_writes_same_db)
+        self.assertEqual(written, 4)
+        c = sqlite3.connect(str(self.db))
+        try:
+            saved = {r[0] for r in c.execute("SELECT symbol FROM charts").fetchall()}
+            self.assertEqual(saved, {"SPY", "AAA", "BBB"})
+        finally:
+            c.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -41,6 +41,14 @@ LABELS = {
     "judged": {"en": "Judged", "zh": "判断于"},
     "after": {"en": "Since the call, vs SPY", "zh": "判断之后（相对 SPY）"},
     "days": {"en": "d", "zh": "天"},
+    "local_fallback": {"en": "Local 9B fallback", "zh": "本地 9B 降级"},
+    "history": {"en": "History", "zh": "历史判断"},
+    "spillover": {"en": "Peer spillover", "zh": "同行外溢"},
+    "by_confidence": {"en": "By confidence", "zh": "按置信度"},
+    "by_reason": {"en": "By trigger", "zh": "按触发源"},
+    "by_novelty": {"en": "By novelty", "zh": "按新颖度"},
+    "no_history": {"en": "No history matching filters.", "zh": "暂无符合条件的历史判断。"},
+    "hide_neutral": {"en": "Hide neutral", "zh": "隐藏中性判断"},
     "hint": {"en": "A hint from the news alone: the action above is unchanged, and its accuracy is still being measured.",
              "zh": "仅是新闻提示：不改变上面的操作建议，准确率仍在统计中。"},
 }
@@ -76,18 +84,26 @@ def hint(doc: Dict[str, Any]) -> Dict[str, Any]:
     d = int(a.get("direction") or 0)
     direction, conf, nov = _pair(DIRECTION, d), _pair(CONFIDENCE, a.get("confidence")), _pair(NOVELTY, a.get("novelty"))
     at = doc["at"] if isinstance(doc["at"], datetime) else datetime.fromisoformat(str(doc["at"]))
+    chain_en = a.get("chain") or []
+    watch_en = a.get("watch") or []
     return {
         "symbol": doc["symbol"],
         "at": at.astimezone(timezone.utc).isoformat(timespec="minutes"),
         "direction": d,
+        "confidence": a.get("confidence") or "",
+        "novelty": a.get("novelty") or "",
+        "engine": doc.get("engine") or "claude",
         "label": {k: f"{LABELS['news'][k]}{': ' if k == 'en' else '：'}{direction[k]}" for k in ("en", "zh")},
         # how much is priced in means nothing when the news has no effect
         "detail": {k: conf[k] + (f" · {nov[k]}" if d else "") for k in ("en", "zh")},
         "summary": {"en": a.get("summary_en") or "", "zh": a.get("summary_zh") or a.get("summary_en") or ""},
-        "chain": a.get("chain") or [],
-        "watch": a.get("watch") or [],
+        "chain": chain_en,
+        "chain_zh": a.get("chain_zh") or chain_en,
+        "watch": watch_en,
+        "watch_zh": a.get("watch_zh") or watch_en,
         "others": [{"symbol": o.get("symbol"), "direction": o.get("direction"), "label": _pair(DIRECTION, o.get("direction")),
-                    "why": o.get("why") or ""} for o in a.get("other_companies") or []],
+                    "why": o.get("why") or "", "why_zh": o.get("why_zh") or o.get("why") or ""}
+                   for o in a.get("other_companies") or []],
         "sources": [{"title": c.get("title") or "", "url": c.get("url") or ""} for c in doc.get("cited") or []],
         "storylines": [{"head": s.get("head") or "", "reason": _reason(s.get("reason")), "n24": s.get("n24")}
                        for s in doc.get("storylines") or []],
@@ -97,16 +113,48 @@ def hint(doc: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def track(docs) -> Dict[str, Any]:
-    """Every scored live call: per horizon, directional calls, how many were right, the mean excess return in
-    the called direction; and a line for the page."""
+def _summarize(docs) -> Dict[str, Any]:
     out: Dict[str, Any] = {}
     for h in HORIZONS:
         k = f"h{h}"
         calls = [((d.get("answer") or {}).get("direction"), d["score"][k]) for d in docs
                  if (d.get("score") or {}).get(k) and (d.get("answer") or {}).get("direction")]
+        neutral = sum(1 for d in docs if (d.get("score") or {}).get(k) and not (d.get("answer") or {}).get("direction"))
+        out[k] = {"calls": len(calls), "right": sum(bool(s.get("right")) for _, s in calls),
+                  "neutral": neutral,
+                  "mean_called_excess": round(sum((1 if dr > 0 else -1) * s["excess"] for dr, s in calls) / len(calls), 2) if calls else None}
+    return out
+
+
+def _spillover(docs) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for h in HORIZONS:
+        k = f"h{h}"
+        calls = [(o.get("direction") or 0, o[k]) for d in docs
+                 for o in ((d.get("score") or {}).get("others") or [])
+                 if o.get(k) and o.get("direction")]
         out[k] = {"calls": len(calls), "right": sum(bool(s.get("right")) for _, s in calls),
                   "mean_called_excess": round(sum((1 if dr > 0 else -1) * s["excess"] for dr, s in calls) / len(calls), 2) if calls else None}
+    return out
+
+
+def _buckets(docs, key_fn) -> Dict[str, Any]:
+    groups: Dict[str, list] = {}
+    for d in docs:
+        k = str(key_fn(d) or "unknown")
+        groups.setdefault(k, []).append(d)
+    return {k: _summarize(items) for k, items in groups.items()}
+
+
+def track(docs) -> Dict[str, Any]:
+    """Every scored live call: per horizon, breakdowns by confidence/novelty/reason/engine/spillover, and a line."""
+    primary = [d for d in docs if (d.get("engine") or "claude") != "local_fallback"]
+    out: Dict[str, Any] = _summarize(primary)
+    out["by_confidence"] = _buckets(primary, lambda d: (d.get("answer") or {}).get("confidence") or "unknown")
+    out["by_novelty"] = _buckets(primary, lambda d: (d.get("answer") or {}).get("novelty") or "unknown")
+    out["by_reason"] = _buckets(primary, lambda d: str(((d.get("storylines") or [{}])[0]).get("reason") or "unknown").partition("+")[0])
+    out["by_engine"] = _buckets(docs, lambda d: d.get("engine") or "claude")
+    out["spillover"] = _spillover(primary)
     parts_en, parts_zh = [], []
     for h in HORIZONS:
         t = out[f"h{h}"]
@@ -130,8 +178,38 @@ def latest(now: Optional[datetime] = None, db=None) -> Dict[str, Any]:
                          {"storylines.members": 0}).sort("at", -1):
         if doc["symbol"] not in hints:
             hints[doc["symbol"]] = hint(doc)
-    scored = list(coll.find({"status": "ok", "score": {"$exists": True}}, {"answer.direction": 1, "score": 1}))
+    scored = list(coll.find(
+        {"status": "ok", "score": {"$exists": True}},
+        {"answer.direction": 1, "answer.confidence": 1, "answer.novelty": 1, "storylines.reason": 1, "engine": 1, "score": 1},
+    ))
     return {"hints": hints, "labels": LABELS, "show_hours": SHOW_HOURS, "track": track(scored)}
+
+
+def history(
+    symbol: Optional[str] = None,
+    limit: int = 30,
+    include_neutral: bool = True,
+    min_confidence: Optional[str] = None,
+    db=None,
+) -> Dict[str, Any]:
+    """Recent valid news-linkage judgments, filterable by symbol, direction != 0, and confidence."""
+    cap = max(1, min(int(limit or 30), 100))
+    q: Dict[str, Any] = {"status": "ok"}
+    if symbol:
+        q["symbol"] = symbol.strip().upper()
+    if not include_neutral:
+        q["answer.direction"] = {"$ne": 0}
+    conf = (min_confidence or "").strip().lower()
+    if conf == "high":
+        q["answer.confidence"] = "high"
+    elif conf == "medium":
+        q["answer.confidence"] = {"$in": ["medium", "high"]}
+    coll = (db if db is not None else _db())[COLLECTION]
+    cur = coll.find(q, {"storylines.members": 0}).sort("at", -1)
+    if hasattr(cur, "limit"):
+        cur = cur.limit(cap)
+    rows = list(cur)[:cap]
+    return {"items": [hint(doc) for doc in rows], "total": len(rows), "labels": LABELS}
 
 
 def get(force: bool = False) -> Dict[str, Any]:

@@ -1374,14 +1374,24 @@ def get_chart(symbol: str, rng: str = "1d", path: Optional[Path] = None) -> Dict
         if row:
             return {**json.loads(row["data"]), "cached": True, "stale": True}
         raise ValueError(f"No chart data for {symbol}{f': {last_err}' if last_err else ''}")
-    conn = _conn(path)
+    conn: Optional[sqlite3.Connection] = None
     try:
+        conn = _write_conn(path)
         conn.execute("INSERT INTO charts(symbol, range, data, fetched_at) VALUES (?, ?, ?, ?) ON CONFLICT(symbol, range) "
                      "DO UPDATE SET data=excluded.data, fetched_at=excluded.fetched_at",
                      (symbol, rng, json.dumps(result), time.time()))
-        conn.commit()
+        conn.execute("COMMIT")
+    except sqlite3.OperationalError as e:
+        if conn is not None and conn.in_transaction:
+            conn.execute("ROLLBACK")
+        print(f"[portfolio] chart cache write skipped for {symbol} ({rng}): {e}")
+    except BaseException:
+        if conn is not None and conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
     return {**result, "cached": False}
 
 

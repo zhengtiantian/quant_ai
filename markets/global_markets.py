@@ -215,13 +215,17 @@ def refresh_global(path: Optional[Path] = None) -> int:
         return 0
     quotes = _fetch_global(due)
     now = time.time()
-    conn = pf._conn(path)
+    conn = pf._write_conn(path)
     try:
         for sym, parsed in quotes.items():
             conn.execute("INSERT INTO global_quotes(symbol, data, fetched_at) VALUES (?, ?, ?) ON CONFLICT(symbol) "
                          "DO UPDATE SET data=excluded.data, fetched_at=excluded.fetched_at",
                          (sym, json.dumps(parsed), now))
-        conn.commit()
+        conn.execute("COMMIT")
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
     finally:
         conn.close()
     return len(quotes)
@@ -338,13 +342,17 @@ def _cached_cnbc(syms: List[str], path: Optional[Path] = None, max_age: float = 
         except Exception:  # noqa: BLE001 - stored values stay
             fresh = {}
         if fresh:
-            conn = pf._conn(path)
+            conn = pf._write_conn(path)
             try:
                 for sym, q in fresh.items():
                     conn.execute("INSERT INTO global_quotes(symbol, data, fetched_at) VALUES (?, ?, ?) ON CONFLICT(symbol) "
                                  "DO UPDATE SET data=excluded.data, fetched_at=excluded.fetched_at", (sym, json.dumps(q), now))
                     stored[sym] = {"symbol": sym, "data": json.dumps(q), "fetched_at": now}
-                conn.commit()
+                conn.execute("COMMIT")
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
             finally:
                 conn.close()
     return stored
@@ -510,6 +518,8 @@ def indices_live(path: Optional[Path] = None, max_age: float = MACRO_TTL, backgr
                 def run():
                     try:
                         _cached_cnbc(syms, path, max_age)
+                    except Exception as e:  # noqa: BLE001 - stored quotes stay
+                        print(f"[global_markets] index refresh failed: {type(e).__name__}: {e}")
                     finally:
                         with _index_lock:
                             _index_running["on"] = False

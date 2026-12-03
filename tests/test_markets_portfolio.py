@@ -656,3 +656,23 @@ class FastWindowTest(unittest.TestCase):
         self.assertEqual(pf.refresh_interval("pre", pf.REFRESH_SECONDS, self.at(9, 30)), 30)
         self.assertEqual(pf.refresh_interval("post", pf.REFRESH_SECONDS, self.at(22, 0)), 30)
         self.assertIsNone(pf.refresh_interval("closed", pf.REFRESH_SECONDS, self.at(12)))   # weekend / holiday
+
+
+class ChartCacheLockResilienceTest(unittest.TestCase):
+    def test_get_chart_returns_data_when_cache_write_locked(self):
+        import sqlite3
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+
+        candles = [{"time": 1796011200, "open": 10.0, "high": 11.0, "low": 9.5, "close": 10.5, "volume": 100.0, "session": "regular"}]
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "m.db"
+            pf.init_db(db_path)
+            with patch.object(pf, "nasdaq_blocked", return_value=False), \
+                 patch.object(pf, "_intraday", return_value={"candles": candles, "prev_close": 10.0}), \
+                 patch.object(pf, "ref_prices", return_value={}), \
+                 patch.object(pf, "_write_conn", side_effect=sqlite3.OperationalError("database is locked")):
+                res = pf.get_chart("NVDA", "1d", path=db_path)
+            self.assertFalse(res["cached"])
+            self.assertEqual(res["candles"], candles)
