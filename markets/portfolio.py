@@ -1461,9 +1461,31 @@ def _post_end_price(symbol: str, day: date) -> Optional[Dict[str, Any]]:
 def ref_prices(symbols: List[str], path: Optional[Path] = None, fetch: bool = True) -> Dict[str, Dict[str, Any]]:
     """{symbol: {ref_price, ref_date}} for the current trading day; symbols without one are left out.
     fetch=False: stored ones only (no network)."""
+    day = trading_day()
+    return _stored_refs(symbols, day.isoformat(), day, path, fetch)
+
+
+def week_start(day: date) -> date:
+    """The Monday of the week `day` is in."""
+    return date.fromordinal(day.toordinal() - day.weekday())
+
+
+# The week's move on the Holdings page (2026-12-03, at the user's request): measured from the after-hours end
+# of the last trading day before the current trading week (last Friday, or Thursday when Friday is a holiday),
+# the same 19:59 ET bar as the day's reference. The trading week is the one trading_day() is in, so on a
+# weekend it is the week just ended (Friday vs the Friday before). Stored in ref_prices under "week:<Monday>".
+def week_ref_prices(symbols: List[str], path: Optional[Path] = None, fetch: bool = True) -> Dict[str, Dict[str, Any]]:
+    """{symbol: {ref_price, ref_date}}: the after-hours end before the current trading week."""
+    monday = week_start(trading_day())
+    return _stored_refs(symbols, f"week:{monday.isoformat()}", monday, path, fetch)
+
+
+def _stored_refs(symbols: List[str], key: str, before: date, path: Optional[Path], fetch: bool) -> Dict[str, Dict[str, Any]]:
+    """The after-hours end before `before` per symbol, stored in ref_prices under `key` (fetched once,
+    a failed fetch retried after REF_RETRY_SECONDS)."""
     if not symbols:
         return {}
-    day = trading_day(); key = day.isoformat(); now = time.time()
+    day = before; now = time.time()
     conn = _conn(path)
     try:
         rows = {r["symbol"]: dict(r) for r in conn.execute(
@@ -1565,6 +1587,11 @@ def get_state(force_quotes: bool = False, path: Optional[Path] = None, cached_qu
                           "close_change": price - pc if pc and price is not None else None,
                           "close_change_pct": (price - pc) / pc * 100 if pc and price is not None else None})
 
+    try:   # the week's move is an extra: a busy database leaves it out rather than failing the page
+        week_refs = week_ref_prices(open_syms, path=path)
+    except sqlite3.OperationalError as e:
+        print(f"[portfolio] week references skipped: {e}")
+        week_refs = {}
     holdings, closed = [], []
     tot = {"market_value": 0.0, "cost": 0.0, "day_pnl": 0.0, "ref_pnl": 0.0, "close_pnl": 0.0, "realized": 0.0, "dividends": 0.0, "priced": 0,
            "fifo_cost": 0.0, "fifo_realized": 0.0}
@@ -1609,6 +1636,13 @@ def get_state(force_quotes: bool = False, path: Optional[Path] = None, cached_qu
             h["ref_change"] = h["day_change"] = price - ref if ref else None
             h["ref_change_pct"] = h["day_change_pct"] = (price - ref) / ref * 100 if ref else None
             h["ref_pnl"] = h["day_pnl"] = h["ref_change"] * p["quantity"] if ref else None
+            # the week: from the after-hours end before this trading week (week_ref_prices), on today's shares
+            wk = week_refs.get(s) or {}
+            wref = wk.get("ref_price")
+            h["week_ref_price"], h["week_ref_date"] = wref, wk.get("ref_date")
+            h["week_change"] = price - wref if wref else None
+            h["week_change_pct"] = (price - wref) / wref * 100 if wref else None
+            h["week_pnl"] = h["week_change"] * p["quantity"] if wref else None
             tot["ref_pnl"] += h["ref_pnl"] or 0.0
             tot["close_pnl"] += h["close_pnl"] or 0.0
             tot["market_value"] += h["market_value"]

@@ -123,6 +123,30 @@ class PortfolioTest(unittest.TestCase):
         with mock.patch.object(pf, "_cnbc_bars", side_effect=AssertionError("fetched again")):
             self.assertAlmostEqual(pf.get_state(path=self.db)["holdings"][0]["ref_pnl"], 30.0)
 
+    def test_week_measured_from_after_hours_end_before_the_week(self):
+        self.assertEqual(pf.week_start(pf.date(2026, 12, 3)), pf.date(2026, 11, 30))
+        self.assertEqual(pf.week_start(pf.date(2026, 12, 6)), pf.date(2026, 11, 30))   # Sunday: the week just ended
+        self.tx(quantity=10, price=180)
+        monday = pf.week_start(pf.trading_day())
+        fri = pf.date.fromordinal(monday.toordinal() - 3)
+        bars = [{"t": fri.strftime("%Y%m%d") + "195900", "close": 200.0}, {"t": fri.strftime("%Y%m%d") + "200500", "close": 999.0},
+                {"t": monday.strftime("%Y%m%d") + "100000", "close": 777.0}]
+        with mock.patch.object(pf, "_cnbc_bars", return_value=bars):
+            h = pf.get_state(path=self.db)["holdings"][0]
+        self.assertEqual(h["week_ref_date"], fri.isoformat())          # last Friday's 19:59 bar, not later ones
+        self.assertAlmostEqual(h["week_ref_price"], 200.0)
+        self.assertAlmostEqual(h["week_change_pct"], 6.5)
+        self.assertAlmostEqual(h["week_pnl"], 10 * (213.0 - 200.0))
+        # stored for the week: no second fetch
+        with mock.patch.object(pf, "_cnbc_bars", side_effect=AssertionError("fetched again")):
+            self.assertAlmostEqual(pf.get_state(path=self.db)["holdings"][0]["week_pnl"], 130.0)
+
+    def test_week_left_out_without_bars(self):
+        self.tx(quantity=10, price=180)
+        h = pf.get_state(path=self.db)["holdings"][0]
+        self.assertIsNone(h["week_change_pct"])
+        self.assertIsNone(h["week_pnl"])
+
     def test_previous_close_stands_in_without_after_hours_bars(self):
         self.tx(quantity=10, price=180)
         h = pf.get_state(path=self.db)["holdings"][0]
