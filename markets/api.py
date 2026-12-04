@@ -162,10 +162,11 @@ def portfolio_hint_scores(held_only: bool = False):
 
 @router.get("/portfolio/volume")
 def portfolio_volume():
-    """Volume of the held and watched stocks: last session, month and year (volume.py, from a file)."""
-    from . import volume
+    """Volume of the held and watched stocks: last session, month and year (volume.py), and today's so far
+    across pre-market, the regular session and after hours (session_volume.py), both from files."""
+    from . import session_volume, volume
     try:
-        return {"status": "success", **volume.state()}
+        return {"status": "success", **volume.state(), "today": session_volume.snapshot()}
     except Exception as e:  # noqa: BLE001
         return _error(e, 500)
 

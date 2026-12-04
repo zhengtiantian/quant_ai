@@ -71,6 +71,9 @@ def start() -> None:
     # institutions and well-known investors: its own thread too (a first load reads ~1,500 SEC filings)
     from . import institutions
     institutions.start()
+    # today's volume across pre-market, the regular session and after hours: one CNBC request a minute
+    from . import session_volume
+    session_volume.start()
     # cases against adding left queued or running by a restart
     from . import devils_advocate
     devils_advocate.resume()
