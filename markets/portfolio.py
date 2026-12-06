@@ -289,9 +289,16 @@ def save_transaction(data: Dict[str, Any], path: Optional[Path] = None) -> int:
                                "note, created_at, request_id, lot_allocations) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                                (*fields, datetime.now().isoformat(sep=" ", timespec="seconds"), request_id, alloc_json)).lastrowid
         # A sale larger than the position at that date would make the books meaningless.
-        _, problems = compute_holdings(_transactions(conn))
+        positions, problems = compute_holdings(_transactions(conn))
         if problems:
             raise ValueError(problems[0])
+        # A sale that closes the position puts the stock on the watchlist (2026-12-06, at the user's request):
+        # it leaves the holdings table and stays followed. One already watched keeps its note and place.
+        if side == "sell" and symbol in positions and positions[symbol]["quantity"] <= EPS:
+            sort = conn.execute("SELECT COALESCE(MAX(sort), 0) + 1 FROM watchlist").fetchone()[0]
+            conn.execute("INSERT INTO watchlist(symbol, note, sort, created_at) VALUES (?, '', ?, ?) "
+                         "ON CONFLICT(symbol) DO NOTHING",
+                         (symbol, sort, datetime.now().isoformat(sep=" ", timespec="seconds")))
         conn.execute("COMMIT")
         return tid
     except BaseException:

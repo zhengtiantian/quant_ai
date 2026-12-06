@@ -147,6 +147,28 @@ class PortfolioTest(unittest.TestCase):
         self.assertIsNone(h["week_change_pct"])
         self.assertIsNone(h["week_pnl"])
 
+    def test_selling_out_puts_the_stock_on_the_watchlist(self):
+        self.tx(quantity=10, price=180)
+        self.tx(side="sell", quantity=4, price=200, trade_date="2026-09-02")
+        self.assertEqual(pf.get_state(path=self.db)["watchlist"], [])          # still held: not watched
+        self.tx(side="sell", quantity=6, price=210, trade_date="2026-09-03")
+        st = pf.get_state(path=self.db)
+        self.assertEqual(st["holdings"], [])
+        self.assertEqual([w["symbol"] for w in st["watchlist"]], ["NVDA"])
+
+    def test_selling_out_keeps_an_existing_watch_note(self):
+        pf.add_watch("NVDA", "AI leader", self.db)
+        self.tx(quantity=10, price=180)
+        self.tx(side="sell", quantity=10, price=200, trade_date="2026-09-02")
+        w = pf.get_state(path=self.db)["watchlist"]
+        self.assertEqual([(x["symbol"], x["note"]) for x in w], [("NVDA", "AI leader")])
+
+    def test_a_failed_sale_adds_nothing(self):
+        self.tx(quantity=10, price=180)
+        with self.assertRaises(ValueError):
+            self.tx(side="sell", quantity=11, price=200, trade_date="2026-09-02")
+        self.assertEqual(pf.get_state(path=self.db)["watchlist"], [])
+
     def test_previous_close_stands_in_without_after_hours_bars(self):
         self.tx(quantity=10, price=180)
         h = pf.get_state(path=self.db)["holdings"][0]
