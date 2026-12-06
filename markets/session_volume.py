@@ -1,6 +1,7 @@
 """Today's trading volume across the US sessions (2026-12-04, at the user's request): it starts at 0 when
-pre-market opens (04:00 ET) and adds up through pre-market, the regular session and after hours until
-20:00 ET; after that it stays at the day's total until the next pre-market opens.
+the trading day opens and adds up through its sessions until 20:00 ET; after that it stays at the day's
+total until the next day opens. Since 2026-12-06 a day opens with its overnight session at 21:00 ET the
+evening before (us_calendar), so the parts are overnight, pre-market, regular and after hours.
 
 CNBC's quote carries the regular session's volume (`volume`, dated by `last_time`) and, in
 ExtendedMktQuote, the volume of the pre-market or after-hours session so far. One batched request a
@@ -19,6 +20,7 @@ import os
 import threading
 import time
 import urllib.parse
+from datetime import date
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
@@ -28,20 +30,31 @@ from . import portfolio as pf
 FILE = Path(os.getenv("SESSION_VOLUME_FILE", str(config.DATA_DIR / "session_volume.json")))
 EVERY = 60                 # seconds between requests while a session is on
 SYMBOLS_TTL = 600          # the followed symbols are re-read every 10 minutes
-PARTS = ("pre", "regular", "post")
+PARTS = ("overnight", "pre", "regular", "post")
+# How CNBC reports overnight trades is unknown before the first session (2026-12-06), so for the first
+# weeks raw replies outside the regular session are kept (a few symbols every 10 minutes, capped) to check
+# the parsing against: does pre-market volume start from 0 at 04:00 or carry the night's on?
+SAMPLES = Path(os.getenv("SESSION_VOLUME_SAMPLES", str(config.DATA_DIR / "overnight_samples.jsonl")))
+SAMPLE_EVERY, SAMPLE_SYMBOLS, SAMPLE_MAX_BYTES = 600, 4, 5_000_000
+_sampled = {"at": 0.0}
 
 _started = threading.Event()
 _symbols = {"at": 0.0, "list": []}
 
 
-def parse(row: Dict[str, Any], day: str) -> Dict[str, Optional[float]]:
-    """{pre, regular, post} from one CNBC quote row for trading day `day` (YYYY-MM-DD); a part not from
-    that day is None."""
+def parse(row: Dict[str, Any], day: str, session: str = "regular") -> Dict[str, Optional[float]]:
+    """{overnight, pre, regular, post} from one CNBC quote row for trading day `day` (YYYY-MM-DD) in the
+    clock's `session`; a part not from that day is None. In the overnight session the extended quote is
+    the night's when it is a trade from after the session opened (portfolio._overnight_trade)."""
     out: Dict[str, Optional[float]] = {p: None for p in PARTS}
-    if str(row.get("last_time") or "")[:10] == day:
+    last_date = str(row.get("last_time") or "")[:10]
+    if last_date == day:
         out["regular"] = pf._money(row.get("volume"))
     ext = row.get("ExtendedMktQuote") or {}
-    if str(ext.get("last_time") or "")[:10] == day:
+    if session == "overnight":
+        if pf._overnight_trade(ext, pf.overnight_open(date.fromisoformat(day)), last_date):
+            out["overnight"] = pf._money(ext.get("volume"))
+    elif str(ext.get("last_time") or "")[:10] == day:
         part = {"PRE_MKT": "pre", "POST_MKT": "post"}.get(str(ext.get("type") or ""))
         if part:
             out[part] = pf._money(ext.get("volume"))
@@ -97,14 +110,34 @@ def _followed() -> List[str]:
 def poll(symbols: List[str], fetch: Callable[[List[str]], Dict[str, Dict[str, Any]]] = _fetch,
          path: Optional[Path] = None, final: bool = False) -> Dict[str, Any]:
     """One request for `symbols`, merged into the stored day and saved; final marks the after-20:00 pass."""
-    day = pf.trading_day().isoformat()
+    day, session = pf.trading_day().isoformat(), pf.session_now()
     rows = fetch(symbols) if symbols else {}
-    parsed = {s: parse(rows[s.upper()], day) for s in symbols if s.upper() in rows}
+    parsed = {s: parse(rows[s.upper()], day, session) for s in symbols if s.upper() in rows}
+    if path is None and session != "regular":
+        _sample(rows, symbols, session, day)
     state = merge(load(path), day, parsed, time.time())
     if final:
         state["final"] = True
     _save(state, path)
     return state
+
+
+def _sample(rows: Dict[str, Dict[str, Any]], symbols: List[str], session: str, day: str) -> None:
+    """Keep a few raw replies (see SAMPLES); never lets a failure reach the caller."""
+    try:
+        now = time.time()
+        if now - _sampled["at"] < SAMPLE_EVERY or (SAMPLES.exists() and SAMPLES.stat().st_size > SAMPLE_MAX_BYTES):
+            return
+        _sampled["at"] = now
+        keep = ("symbol", "last", "last_time", "change", "volume", "curmktstatus", "ExtendedMktQuote")
+        with SAMPLES.open("a") as f:
+            for s in symbols[:SAMPLE_SYMBOLS]:
+                r = rows.get(s.upper())
+                if r:
+                    f.write(json.dumps({"at": now, "session": session, "trading_day": day,
+                                        **{k: r.get(k) for k in keep}}) + "\n")
+    except Exception as e:  # noqa: BLE001
+        print(f"[session_volume] sample skipped: {type(e).__name__}: {e}")
 
 
 def due(state: Dict[str, Any], session: str, day: str) -> Optional[str]:

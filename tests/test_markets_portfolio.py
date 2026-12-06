@@ -659,6 +659,54 @@ if __name__ == "__main__":
     unittest.main()
 
 
+class OvernightCnbcTest(unittest.TestCase):
+    """CNBC quotes in the overnight session (23-hour trading from Sunday 2026-12-06 21:00 ET)."""
+
+    def _quote(self, now, session, ext, last_time="2026-12-04T16:00:00.000-0500"):
+        from datetime import datetime
+        payload = {"FormattedQuoteResult": {"FormattedQuote": [{
+            "symbol": "NVDA", "code": "0", "name": "NVIDIA", "last": "138.81", "change": "-11.76",
+            "change_pct": "-7.81", "last_time": last_time, "curmktstatus": "POST_MKT", "volume": "286231184",
+            "ExtendedMktQuote": ext}]}}
+        with mock.patch.object(pf, "session_now", return_value=session), \
+             mock.patch.object(pf, "_get_json", return_value=payload), \
+             mock.patch.object(pf, "datetime") as mock_dt:
+            mock_dt.side_effect = lambda *a, **k: datetime(*a, **k)
+            mock_dt.now.return_value = now
+            mock_dt.strptime = datetime.strptime
+            return REAL_FETCH_CNBC([("NVDA", "stocks")])["NVDA"]
+
+    def _et(self, *args):
+        from datetime import datetime
+        return datetime(*args, tzinfo=pf.US_EAST)
+
+    def test_a_night_trade_is_the_price(self):
+        ext = {"type": "OVERNIGHT", "last": "135.10", "change": "-3.71", "change_pct": "-2.67",
+               "last_time": "2026-12-06T21:40:12.000-0500"}
+        q = self._quote(self._et(2026, 12, 6, 22, 0), "overnight", ext)
+        self.assertEqual((q["price"], q["session"], q["price_basis"]), (135.10, "overnight", "last"))
+        self.assertEqual((q["regular_price"], q["prev_close"]), (138.81, 138.81))   # Monday's baseline: Friday's close
+        self.assertEqual(q["session_change_pct"], -2.67)
+
+    def test_before_the_first_night_trade_the_after_hours_close_stands(self):
+        ext = {"type": "POST_MKT", "last": "133.62", "change": "-5.19", "change_pct": "-3.74",
+               "last_time": "2026-12-04T19:59:56.000-0500"}
+        q = self._quote(self._et(2026, 12, 6, 21, 5), "overnight", ext)
+        self.assertEqual((q["price"], q["price_basis"]), (133.62, "post_close"))
+
+    def test_a_stale_extended_quote_from_before_the_evening_is_ignored(self):
+        # 2026-12-06 afternoon: Friday's pre-market quote, dated Saturday, bare dates only
+        ext = {"type": "PRE_MKT", "last": "341.60", "change": "-5.25", "change_pct": "-1.51%", "last_time": "2026-12-05"}
+        q = self._quote(self._et(2026, 12, 6, 21, 30), "overnight", ext, last_time="2026-12-04")
+        self.assertEqual((q["price"], q["price_basis"]), (138.81, "last"))
+
+    def test_pre_market_keeps_the_nights_last_trade_until_its_own_first(self):
+        ext = {"type": "OVERNIGHT", "last": "136.00", "change": "-2.81", "change_pct": "-2.02",
+               "last_time": "2026-12-07T03:58:00.000-0500"}
+        q = self._quote(self._et(2026, 12, 7, 4, 1), "pre", ext)
+        self.assertEqual((q["price"], q["session"]), (136.00, "pre"))
+
+
 class FastWindowTest(unittest.TestCase):
     """10:00-22:00 Dublin: every 5 s in any trading session (asked 2026-10-22)."""
 

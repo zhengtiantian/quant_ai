@@ -7,6 +7,12 @@ holiday now reads as closed, exactly like a weekend.
 
 Unscheduled closures (a national day of mourning, a storm) are not known in advance and are not
 covered; on such a day Nasdaq's own "Closed" status still wins where a quote carries it.
+
+From Sunday 2026-12-06 21:00 ET, Nasdaq and NYSE Arca trade 23 hours a day, five days a week: an
+overnight session from 21:00 ET the evening before a trading day to its 04:00 pre-market, then
+pre-market, the regular session and after hours as before. The only daily pause is 20:00-21:00 ET.
+An overnight session belongs to the trading day it leads into (Sunday night is Monday's), so it runs
+only on the evening before a trading day: not on Friday night, nor the night before a holiday.
 """
 
 from __future__ import annotations
@@ -18,6 +24,8 @@ from typing import FrozenSet
 REGULAR_CLOSE_HOUR = 16
 EARLY_CLOSE_HOUR = 13
 POST_HOURS = 4                      # after-hours trading runs until four hours after the close
+PRE_OPEN_HOUR = 4                   # pre-market opens at 04:00 ET
+OVERNIGHT_OPEN_HOUR = 21            # the overnight session opens at 21:00 ET the evening before (2026-12-06)
 
 
 def _easter(year: int) -> date:

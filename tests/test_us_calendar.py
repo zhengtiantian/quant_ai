@@ -59,12 +59,14 @@ class SessionTests(unittest.TestCase):
 
     def test_trading_day_on_and_after_a_holiday(self):
         self.assertEqual(pf.trading_day(et(2026, 11, 26, 10, 0)), date(2026, 11, 25))
-        self.assertEqual(pf.trading_day(et(2026, 11, 27, 3, 59)), date(2026, 11, 25))
-        self.assertEqual(pf.trading_day(et(2026, 11, 27, 4, 0)), date(2026, 11, 27))
+        self.assertEqual(pf.trading_day(et(2026, 11, 25, 21, 30)), date(2026, 11, 25))   # no night before a holiday
+        self.assertEqual(pf.trading_day(et(2026, 11, 26, 20, 59)), date(2026, 11, 25))
+        self.assertEqual(pf.trading_day(et(2026, 11, 26, 21, 0)), date(2026, 11, 27))    # Friday's overnight session
+        self.assertEqual(pf.trading_day(et(2026, 11, 27, 3, 59)), date(2026, 11, 27))
         self.assertEqual(pf.trading_day(et(2026, 11, 28, 10, 0)), date(2026, 11, 27))
 
     def test_next_session_skips_the_holiday(self):
-        self.assertEqual(pf.seconds_until_next_session(et(2026, 11, 25, 21, 0)), 31 * 3600)   # to 11/27 04:00
+        self.assertEqual(pf.seconds_until_next_session(et(2026, 11, 25, 21, 0)), 24 * 3600)   # to 11/26 21:00
 
     def test_after_hours_end_after_an_early_close(self):
         self.assertEqual(pf._post_close_cutoff(et(2026, 11, 27, 18, 0)), et(2026, 11, 27, 17, 0).timestamp())
@@ -73,6 +75,48 @@ class SessionTests(unittest.TestCase):
     def test_volume_session(self):
         self.assertEqual(volume.last_complete_session(et(2026, 11, 26, 18, 0)), date(2026, 11, 25))
         self.assertEqual(volume.last_complete_session(et(2026, 11, 27, 13, 5)), date(2026, 11, 27))
+
+
+class OvernightSessionTests(unittest.TestCase):
+    """23-hour trading from Sunday 2026-12-06 21:00 ET: an overnight session from 21:00 the evening before a
+    trading day to 04:00, the day's other sessions as before, and a pause from 20:00 to 21:00."""
+
+    def test_sunday_night_is_mondays_overnight_session(self):
+        self.assertEqual(pf.session_now(et(2026, 12, 6, 20, 59)), "closed")
+        self.assertEqual(pf.session_now(et(2026, 12, 6, 21, 0)), "overnight")
+        self.assertEqual(pf.session_now(et(2026, 12, 7, 3, 59)), "overnight")
+        self.assertEqual(pf.session_now(et(2026, 12, 7, 4, 0)), "pre")
+        self.assertEqual(pf.trading_day(et(2026, 12, 6, 20, 59)), date(2026, 12, 4))
+        self.assertEqual(pf.trading_day(et(2026, 12, 6, 21, 0)), date(2026, 12, 7))
+        self.assertEqual(pf.trading_day(et(2026, 12, 7, 2, 0)), date(2026, 12, 7))
+
+    def test_the_pause_between_after_hours_and_the_next_night(self):
+        self.assertEqual(pf.session_now(et(2026, 12, 7, 19, 59)), "post")
+        self.assertEqual(pf.session_now(et(2026, 12, 7, 20, 30)), "closed")
+        self.assertEqual(pf.trading_day(et(2026, 12, 7, 20, 30)), date(2026, 12, 7))
+        self.assertEqual(pf.session_now(et(2026, 12, 7, 21, 0)), "overnight")
+        self.assertEqual(pf.trading_day(et(2026, 12, 7, 21, 0)), date(2026, 12, 8))
+        self.assertEqual(pf.seconds_until_next_session(et(2026, 12, 7, 20, 30)), 30 * 60)
+
+    def test_no_session_on_friday_night_or_the_night_before_a_holiday(self):
+        self.assertEqual(pf.session_now(et(2026, 12, 11, 22, 0)), "closed")       # Friday
+        self.assertEqual(pf.session_now(et(2026, 12, 12, 2, 0)), "closed")        # Saturday
+        self.assertEqual(pf.trading_day(et(2026, 12, 11, 22, 0)), date(2026, 12, 11))
+        self.assertEqual(pf.seconds_until_next_session(et(2026, 12, 11, 22, 0)), 47 * 3600)   # to Sunday 21:00
+        self.assertEqual(pf.session_now(et(2026, 12, 24, 21, 30)), "closed")      # Christmas Day next
+        self.assertEqual(pf.session_now(et(2026, 12, 27, 21, 30)), "overnight")   # Monday 12/28 trades
+        self.assertEqual(pf.session_now(et(2026, 11, 26, 2, 0)), "closed")        # Thanksgiving, early morning
+
+    def test_early_close_day_pauses_from_17_to_21(self):
+        self.assertEqual(pf.session_now(et(2026, 11, 27, 18, 0)), "closed")
+        self.assertEqual(pf.session_now(et(2026, 11, 26, 23, 0)), "overnight")   # into the early-close Friday
+
+    def test_bars_from_21_00_belong_to_the_next_trading_day(self):
+        self.assertEqual(pf._bar_day("20261206213000"), "20261207")
+        self.assertEqual(pf._bar_day("20261207035500"), "20261207")
+        self.assertEqual(pf._bar_day("20261207195900"), "20261207")
+        self.assertEqual([pf._bar_session(h * 60) for h in (0, 3, 4, 9, 10, 16, 19, 21, 23)],
+                         ["overnight", "overnight", "pre", "pre", "regular", "post", "post", "overnight", "overnight"])
 
 
 class HolidayQuoteTests(unittest.TestCase):

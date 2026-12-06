@@ -38,13 +38,15 @@ EPS = 1e-9
 SNAP_EPS = 5e-9  # half of 1e-8 (Revolut 8-decimal share precision)
 
 TX_TYPES = {"buy": "Buy", "sell": "Sell", "dividend": "Dividend", "fee": "Fee"}
-SESSIONS = {"pre": "Pre-market", "regular": "Market open", "post": "After hours", "closed": "Closed"}
+SESSIONS = {"overnight": "Overnight", "pre": "Pre-market", "regular": "Market open", "post": "After hours", "closed": "Closed"}
+# The sessions outside the regular one (the overnight session from 2026-12-06, see us_calendar).
+EXTENDED = ("overnight", "pre", "post")
 # Seconds a quote stays fresh, by session. The page polls every REFRESH_SECONDS[session];
-# while the market is closed it does not poll at all and wakes up when pre-market opens.
+# while the market is closed it does not poll at all and wakes up when the next session opens.
 # Held symbols refresh fast during the regular session; the watchlist is a once-a-minute glance.
-QUOTE_TTL = {"regular": 5, "pre": 30, "post": 30, "closed": 3600}             # holdings
-WATCH_TTL = {"regular": 5, "pre": 30, "post": 30, "closed": 3600}             # watchlist
-REFRESH_SECONDS = {"regular": 5, "pre": 30, "post": 30, "closed": None}
+QUOTE_TTL = {"regular": 5, "overnight": 30, "pre": 30, "post": 30, "closed": 3600}             # holdings
+WATCH_TTL = {"regular": 5, "overnight": 30, "pre": 30, "post": 30, "closed": 3600}             # watchlist
+REFRESH_SECONDS = {"regular": 5, "overnight": 30, "pre": 30, "post": 30, "closed": None}
 # The user's waking hours (Dublin): every 5 s in the regular session. Pre-market and after hours
 # were 5 s too (asked 2026-10-22) until Nasdaq blocked the client on 2026-11-10; they are back to
 # the tables' 30 s (user's call, 2026-11-10). Outside the window the tables above apply.
@@ -69,7 +71,10 @@ NASDAQ = "https://api.nasdaq.com/api/quote/{sym}/{endpoint}?assetclass={cls}"
 HEADERS = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
                          "(KHTML, like Gecko) Chrome/126.0 Safari/537.36",
            "Accept": "application/json"}
-_STATUS_TO_SESSION = {"pre-market": "pre", "open": "regular", "after-hours": "post", "closed": "closed"}
+# "overnight" is a guess at Nasdaq's label for the new session (not seen yet on 2026-12-06); an unknown
+# status falls back to the clock anyway.
+_STATUS_TO_SESSION = {"pre-market": "pre", "open": "regular", "after-hours": "post", "closed": "closed",
+                      "overnight": "overnight", "overnight trading": "overnight"}
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS transactions (
@@ -721,31 +726,40 @@ def _post_close_cutoff(now: Optional[datetime] = None) -> float:
 
 def session_now(now: Optional[datetime] = None) -> str:
     """US equity session by the clock and the market calendar (a holiday is closed like a weekend; an
-    early-close day ends at 13:00 ET); Nasdaq's own status wins when known."""
+    early-close day ends at 13:00 ET); Nasdaq's own status wins when known. Since 2026-12-06 the overnight
+    session runs from 21:00 ET the evening before a trading day to 04:00; 20:00-21:00 is the only pause."""
     t = (now or datetime.now(US_EAST)).astimezone(US_EAST)
-    if not us_calendar.is_trading_day(t.date()):
+    d, hm = t.date(), t.hour * 60 + t.minute
+    if hm >= us_calendar.OVERNIGHT_OPEN_HOUR * 60:
+        return "overnight" if us_calendar.is_trading_day(date.fromordinal(d.toordinal() + 1)) else "closed"
+    if not us_calendar.is_trading_day(d):
         return "closed"
-    hm = t.hour * 60 + t.minute
-    close = us_calendar.close_hour(t.date()) * 60
-    if 4 * 60 <= hm < 9 * 60 + 30:
+    close = us_calendar.close_hour(d) * 60
+    if hm < us_calendar.PRE_OPEN_HOUR * 60:
+        return "overnight"
+    if hm < 9 * 60 + 30:
         return "pre"
-    if 9 * 60 + 30 <= hm < close:
+    if hm < close:
         return "regular"
-    if close <= hm < close + us_calendar.POST_HOURS * 60:
+    if hm < close + us_calendar.POST_HOURS * 60:
         return "post"
     return "closed"
 
 
+def overnight_open(day: date) -> datetime:
+    """When trading day `day`'s overnight session opens: 21:00 ET the calendar day before."""
+    prev = date.fromordinal(day.toordinal() - 1)
+    return datetime(prev.year, prev.month, prev.day, us_calendar.OVERNIGHT_OPEN_HOUR, tzinfo=US_EAST)
+
+
 def seconds_until_next_session(now: Optional[datetime] = None) -> int:
-    """Seconds until the next pre-market open (4:00 ET on a trading day)."""
-    from datetime import timedelta
+    """Seconds until the next session opens. Every trading day starts with its overnight session, so
+    from a pause, a weekend or a holiday that is 21:00 ET the evening before the next trading day."""
     t = (now or datetime.now(US_EAST)).astimezone(US_EAST)
-    nxt = t.replace(hour=4, minute=0, second=0, microsecond=0)
-    if nxt <= t:
-        nxt += timedelta(days=1)
-    while not us_calendar.is_trading_day(nxt.date()):
-        nxt += timedelta(days=1)
-    return max(60, int((nxt - t).total_seconds()))
+    d = us_calendar.next_trading_day(t.date()) if us_calendar.is_trading_day(t.date()) else t.date()
+    while not us_calendar.is_trading_day(d) or overnight_open(d) <= t:
+        d = us_calendar.next_trading_day(d)
+    return max(60, int((overnight_open(d) - t).total_seconds()))
 
 
 def fetch_quote(symbol: str, asset_class: Optional[str] = None, known_prev_close: Optional[float] = None) -> Dict[str, Any]:
@@ -910,7 +924,7 @@ EXT_MAX_SPREAD = 0.02            # a quote wider than 2% of its midpoint is too 
 
 
 def _sane_extended_price(price: float, session: str, bid: Optional[float], ask: Optional[float]):
-    if session not in ("pre", "post") or not bid or not ask or bid <= 0 or ask < bid:
+    if session not in EXTENDED or not bid or not ask or bid <= 0 or ask < bid:
         return price, "last"
     mid = (bid + ask) / 2
     if (ask - bid) / mid > EXT_MAX_SPREAD:
@@ -926,7 +940,8 @@ def _sane_extended_price(price: float, session: str, bid: Optional[float], ask: 
 BATCH_SIZE = 25
 _BATCH_MISSES: set = set()        # symbols the batch reply left out; fetched per symbol in parallel
 _BATCH_STATUS = {"market open": "regular", "pre market": "pre", "pre-market": "pre", "after hours": "post",
-                 "after-hours": "post", "market closed": "closed", "closed": "closed"}
+                 "after-hours": "post", "market closed": "closed", "closed": "closed",
+                 "overnight": "overnight", "overnight trading": "overnight"}
 
 
 EXT_JUMP = 0.03                  # an unconfirmed extended-hours move larger than this waits one refresh
@@ -935,7 +950,7 @@ EXT_JUMP = 0.03                  # an unconfirmed extended-hours move larger tha
 def _hold_back_jump(new: Dict[str, Any], old: Dict[str, Any]) -> Dict[str, Any]:
     """Outside the regular session, when no bid/ask vouched for the price, a jump of more than
     EXT_JUMP from the previous price is shown only once the next refresh confirms it."""
-    if new.get("session") not in ("pre", "post") or new.get("price_basis") == "mid" or not old.get("price"):
+    if new.get("session") not in EXTENDED or new.get("price_basis") == "mid" or not old.get("price"):
         return new
     prev, cand = old["price"], new["price"]
     if abs(cand - prev) / prev <= EXT_JUMP:
@@ -998,6 +1013,7 @@ def fetch_quotes_cnbc(items: List[tuple]) -> Dict[str, Dict[str, Any]]:
             for q in ((d.get("FormattedQuoteResult") or {}).get("FormattedQuote")) or []}
     today = datetime.now(US_EAST).date().isoformat()
     session = session_now()
+    night_open = overnight_open(trading_day()) if session in ("overnight", "pre") else None
     out: Dict[str, Dict[str, Any]] = {}
     for s, cls in items:
         q = rows.get(s.upper()) or {}
@@ -1009,34 +1025,72 @@ def fetch_quotes_cnbc(items: List[tuple]) -> Dict[str, Dict[str, Any]]:
         traded_today = last_date == today
         # Before today's open `last` is yesterday's close, the baseline itself; after it (and while
         # closed overnight / on weekends / on holidays), `last` is the latest regular close and
-        # `last - change` is the prior regular close.
+        # `last - change` is the prior regular close. In the overnight session `last` is the previous
+        # trading day's close, the baseline of the day the session leads into.
         prev_close = round(last - change, 4) if (traded_today or session == "closed") and change is not None else last
         ext = q.get("ExtendedMktQuote") or {}
         ext_price = _money(ext.get("last"))
         ext_date = str(ext.get("last_time") or "")[:10]
-        if session == "closed":
-            use_ext = (ext_price is not None and ext.get("type") == "POST_MKT"
-                       and (ext_date == today or (bool(ext_date) and ext_date == last_date)))
+        post_close = (ext_price is not None and ext.get("type") == "POST_MKT"
+                      and (ext_date == today or (bool(ext_date) and ext_date == last_date)))
+        if session == "overnight":
+            # A trade since the session opened, whatever CNBC calls it; until there is one, the last
+            # after-hours close stands, as when closed.
+            night = ext_price is not None and _overnight_trade(ext, night_open, last_date)
+            use_ext, closing = night or post_close, not night and post_close
+        elif session == "closed":
+            use_ext = closing = post_close
         else:
-            use_ext = (session != "regular" and ext_price is not None and ext.get("type") in _CNBC_EXT_TYPES
-                       and ext_date == today)
+            # in pre-market, the night's last trade stands until the first pre-market one
+            use_ext = (session != "regular" and ext_price is not None
+                       and ((ext.get("type") in _CNBC_EXT_TYPES and ext_date == today)
+                            or (session == "pre" and _overnight_trade(ext, night_open, last_date))))
+            closing = False
         if use_ext:
             price, s_change, s_pct = ext_price, _money(ext.get("change")), _money(ext.get("change_pct"))
             regular_price, regular_time, trade_time = last, q.get("last_time"), ext.get("last_time")
         else:
             price, regular_time, trade_time = last, None, q.get("last_time")
             s_change, s_pct = (change, change_pct) if session in ("regular", "closed") or traded_today else (None, None)
-            regular_price = last if session in ("pre", "post") else None
+            regular_price = last if session in EXTENDED else None
         out[s] = {
             "symbol": s, "asset_class": cls or "stocks", "name": q.get("name") or s,
             "price": price, "session": session, "market_status": q.get("curmktstatus"),
             "trade_time": trade_time, "session_change": s_change, "session_change_pct": s_pct,
             "regular_price": regular_price, "regular_time": regular_time,
-            "prev_close": prev_close, "prev_close_date": today if session != "closed" else None,
-            "source": "cnbc", "price_basis": "post_close" if use_ext and session == "closed" else "last",
+            "prev_close": prev_close, "prev_close_date": today if session not in ("closed", "overnight") else None,
+            "source": "cnbc", "price_basis": "post_close" if closing else "last",
             "volume": _money(q.get("volume")),
         }
     return out
+
+
+def _cnbc_time(value: Any) -> Optional[datetime]:
+    """CNBC's last_time as a datetime when it has the time of day ("2026-11-20T19:59:56.599-0500");
+    None when it is a bare date ("2026-12-04", as on 2026-12-06) or missing."""
+    for fmt in ("%Y-%m-%dT%H:%M:%S.%f%z", "%Y-%m-%dT%H:%M:%S%z"):
+        try:
+            return datetime.strptime(str(value or ""), fmt)
+        except ValueError:
+            continue
+    return None
+
+
+# What CNBC calls an overnight trade is not known before the first session (2026-12-06), and on that
+# Sunday its ExtendedMktQuote for AAPL / TSM was Friday's pre-market dated Saturday. So an extended quote
+# counts as overnight only when it is from after the session opened: by its time when it has one, else
+# by its date (on or after the opening evening), and an after-hours quote from the last regular session's
+# own day is that session's close, not a night trade.
+def _overnight_trade(ext: Dict[str, Any], opened: Optional[datetime], last_date: str) -> bool:
+    if opened is None:
+        return False
+    ts = _cnbc_time(ext.get("last_time"))
+    if ts is not None:
+        return ts >= opened
+    d = str(ext.get("last_time") or "")[:10]
+    if not d or d < opened.date().isoformat():
+        return False
+    return not (ext.get("type") == "POST_MKT" and d == last_date)
 
 
 # Per-symbol Nasdaq requests in one round are capped, and a symbol is asked on its own at most once
@@ -1117,8 +1171,8 @@ def _get_quotes_raw(symbols: List[str], force: bool = False, path: Optional[Path
 
     results = []
     cnbc_tried = False
-    if todo and clock_session in ("pre", "post", "closed"):
-        # Pre-market / after hours / closed: CNBC first, one request for every symbol; it returns
+    if todo and clock_session in EXTENDED + ("closed",):
+        # Overnight / pre-market / after hours / closed: CNBC first, one request for every symbol; it returns
         # the exact final 19:59 ET after-hours close in ExtendedMktQuote even overnight and on
         # weekends, avoiding Nasdaq's stale-replica info replies and per-symbol rate limits.
         cnbc_tried = True
@@ -1231,9 +1285,24 @@ def _intraday(symbol: str, cls: str) -> Dict[str, Any]:
     for c in candles:
         t = datetime.fromtimestamp(c["time"], timezone.utc)
         hm = t.hour * 60 + t.minute
-        c["session"] = "pre" if hm < 570 else "post" if hm >= 960 else "regular"
+        c["session"] = _bar_session(hm)
     prev = _money(data.get("chartPrevClose")) if data.get("chartPrevClose") is not None else None
     return {"candles": candles, "prev_close": prev}
+
+
+def _bar_session(hm: int) -> str:
+    """The session of an intraday bar from its ET clock minute (overnight from 21:00 to 04:00, 2026-12-06)."""
+    if hm < us_calendar.PRE_OPEN_HOUR * 60 or hm >= us_calendar.OVERNIGHT_OPEN_HOUR * 60:
+        return "overnight"
+    return "pre" if hm < 570 else "post" if hm >= 960 else "regular"
+
+
+def _bar_day(t: str) -> str:
+    """The trading day (YYYYMMDD) of a bar stamped YYYYMMDDHHMMSS in ET: a bar from 21:00 on is the next
+    day's overnight session."""
+    if int(t[8:10]) >= us_calendar.OVERNIGHT_OPEN_HOUR:
+        return date.fromordinal(datetime.strptime(t[:8], "%Y%m%d").date().toordinal() + 1).strftime("%Y%m%d")
+    return t[:8]
 
 
 SPIKE = 0.02
@@ -1295,25 +1364,26 @@ def _cnbc_bars(symbol: str, interval: str, start: date, end: date) -> List[Dict[
 
 
 def _intraday_cnbc(symbol: str, path: Optional[Path] = None) -> Dict[str, Any]:
-    """The latest day with bars in the last few (today once pre-market has traded), as _intraday returns."""
+    """The latest trading day with bars in the last few (today's once its overnight session has traded),
+    as _intraday returns; a day's bars start with its overnight session the evening before."""
     from datetime import timezone
     today = datetime.now(US_EAST).date()
     bars = _cnbc_bars(symbol, f"{INTRADAY_BUCKET_MIN}M", date.fromordinal(today.toordinal() - 5), today)
-    day = max((b["t"][:8] for b in bars), default=None)
+    day = max((_bar_day(b["t"]) for b in bars), default=None)
     candles = []
     for b in bars:
-        if b["t"][:8] != day:
+        if _bar_day(b["t"]) != day:
             continue
         t = datetime.strptime(b["t"], "%Y%m%d%H%M%S").replace(tzinfo=timezone.utc)
         hm = t.hour * 60 + t.minute
         candles.append({"time": int(t.timestamp()), "open": b["open"], "high": b["high"], "low": b["low"],
                         "close": b["close"], "volume": b["volume"],
-                        "session": "pre" if hm < 570 else "post" if hm >= 960 else "regular"})
+                        "session": _bar_session(hm)})
     prev = None
     conn = _conn(path)
     try:
         row = conn.execute("SELECT data FROM quotes WHERE symbol = ?", (symbol,)).fetchone()
-        if row and day == today.strftime("%Y%m%d"):
+        if row and day == trading_day().strftime("%Y%m%d"):
             prev = json.loads(row["data"]).get("prev_close")
     finally:
         conn.close()
@@ -1453,11 +1523,16 @@ REF_RETRY_SECONDS = 600
 
 
 def trading_day(now: Optional[datetime] = None) -> date:
-    """The trading day the clock is in: today from 04:00 ET on a trading day, otherwise the trading day
-    before (on a holiday or a weekend, the last one)."""
+    """The trading day the clock is in. Since 2026-12-06 a trading day starts with its overnight session
+    at 21:00 ET the evening before (Sunday 21:00 is Monday's), so: tomorrow from 21:00 when tomorrow
+    trades, else today on a trading day, otherwise the trading day before (a holiday or a weekend).
+    Until then it started at the 04:00 pre-market."""
     t = (now or datetime.now(US_EAST)).astimezone(US_EAST)
     d = t.date()
-    if us_calendar.is_trading_day(d) and t.hour >= 4:
+    nxt = date.fromordinal(d.toordinal() + 1)
+    if t.hour >= us_calendar.OVERNIGHT_OPEN_HOUR and us_calendar.is_trading_day(nxt):
+        return nxt
+    if us_calendar.is_trading_day(d):
         return d
     return us_calendar.previous_trading_day(d)
 
