@@ -30,14 +30,14 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 from zoneinfo import ZoneInfo
 
-from . import budget_link, global_markets, us_calendar
+from . import backup, budget_link, global_markets, us_calendar
 from .config import DB_PATH, connect_db, run_schema_once
 
 US_EAST = ZoneInfo("America/New_York")
 EPS = 1e-9
 SNAP_EPS = 5e-9  # half of 1e-8 (Revolut 8-decimal share precision)
 
-TX_TYPES = {"buy": "Buy", "sell": "Sell", "dividend": "Dividend", "fee": "Fee"}
+TX_TYPES = {"buy": "Buy", "sell": "Sell", "dividend": "Dividend", "fee": "Fee", "split": "Split"}
 SESSIONS = {"overnight": "Overnight", "pre": "Pre-market", "regular": "Market open", "post": "After hours", "closed": "Closed"}
 # The sessions outside the regular one (the overnight session from 2026-12-06, see us_calendar).
 EXTENDED = ("overnight", "pre", "post")
@@ -143,6 +143,7 @@ def set_cash(amount: Any, path: Optional[Path] = None) -> float:
 
 def _ensure_portfolio_schema(conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA)
+    conn.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
     # request_id: the idempotency key of the save that created the row (added 2026-10-20).
     if "request_id" not in {r["name"] for r in conn.execute("PRAGMA table_info(transactions)")}:
         conn.execute("ALTER TABLE transactions ADD COLUMN request_id TEXT")
@@ -156,6 +157,10 @@ def _ensure_portfolio_schema(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE transactions ADD COLUMN budget_entry_id INTEGER")
     if "lot_allocations" not in cols:
         conn.execute("ALTER TABLE transactions ADD COLUMN lot_allocations TEXT")
+    if "trade_time" not in cols:
+        conn.execute("ALTER TABLE transactions ADD COLUMN trade_time TEXT")
+    if "fx_rate_eur" not in cols:
+        conn.execute("ALTER TABLE transactions ADD COLUMN fx_rate_eur REAL")
 
 
 def init_db(path: Optional[Path] = None) -> None:
@@ -183,6 +188,45 @@ def _num(v, name: str, minimum: float = 0.0) -> float:
     if x < minimum:
         raise ValueError(f"{name} cannot be less than {minimum:g}")
     return x
+
+
+def _parse_trade_time(raw: Any) -> Optional[str]:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    m = re.fullmatch(r"(\d{2}):(\d{2})(?::(\d{2}))?", text)
+    if not m:
+        raise ValueError("Trade time must be HH:MM or HH:MM:SS")
+    hh, mm, ss = int(m.group(1)), int(m.group(2)), int(m.group(3) or 0)
+    if not (0 <= hh <= 23 and 0 <= mm <= 59 and 0 <= ss <= 59):
+        raise ValueError("Trade time must be HH:MM or HH:MM:SS")
+    return f"{hh:02d}:{mm:02d}:{ss:02d}"
+
+
+def _parse_fx_rate(raw: Any) -> Optional[float]:
+    if raw is None or str(raw).strip() == "":
+        return None
+    val = _num(raw, "FX rate (USD→EUR)")
+    if val <= 0:
+        raise ValueError("FX rate (USD→EUR) must be greater than 0")
+    return round(val, 6)
+
+
+def _tx_sort_key(t: Dict[str, Any]) -> tuple:
+    tt = (t.get("trade_time") or "").strip()
+    return (t["trade_date"], 0 if tt else 1, tt, int(t["id"]))
+
+
+def _cash_delta(side: str, quantity: float, price: float, fee: float) -> float:
+    if side == "buy":
+        return -(quantity * price + fee)
+    if side == "sell":
+        return quantity * price - fee
+    if side == "dividend":
+        return price - fee
+    if side == "fee":
+        return -(price + fee)
+    return 0.0
 
 
 def _parse_lot_allocations(raw: Any) -> Optional[List[Dict[str, Any]]]:
@@ -237,8 +281,13 @@ def save_transaction(data: Dict[str, Any], path: Optional[Path] = None) -> int:
         trade_date = date.fromisoformat(str(data.get("trade_date") or "")).isoformat()
     except ValueError:
         raise ValueError("Date must be YYYY-MM-DD")
+    trade_time = _parse_trade_time(data.get("trade_time"))
+    fx_rate_eur = _parse_fx_rate(data.get("fx_rate_eur"))
     quantity = _num(data.get("quantity"), "Quantity")
-    price = _num(data.get("price"), "Price" if side in ("buy", "sell") else "Amount")
+    price = _num(
+        data.get("price"),
+        "Split ratio" if side == "split" else ("Price" if side in ("buy", "sell") else "Amount"),
+    )
     # "Bought $100 worth at $8": the share count follows from the amount (Revolut buys by amount).
     if side in ("buy", "sell") and data.get("entry_mode") == "amount":
         amount = _num(data.get("amount"), "Amount")
@@ -260,13 +309,22 @@ def save_transaction(data: Dict[str, Any], path: Optional[Path] = None) -> int:
         quantity = 0.0
         if price <= 0:
             raise ValueError("Dividend / fee amount must be greater than 0")
+    if side == "split":
+        quantity = 0.0
+        fee = 0.0
+        if price <= 0 or abs(price - 1.0) <= 1e-9:
+            raise ValueError("Split ratio must be > 0 and not 1")
     tid = int(data["id"]) if data.get("id") not in (None, "") else None
     request_id = str(data.get("request_id") or "").strip()[:64] or None
-    fields = (trade_date, symbol, side, quantity, price, fee, "USD", str(data.get("note") or "").strip())
+    sync_cash = bool(data.get("sync_cash"))
+    note = str(data.get("note") or "").strip()
     conn = _write_conn(path)
     try:
         if tid:
-            old = conn.execute("SELECT symbol, side, lot_allocations FROM transactions WHERE id=?", (tid,)).fetchone()
+            old = conn.execute(
+                "SELECT symbol, side, quantity, price, fee, lot_allocations FROM transactions WHERE id=?",
+                (tid,),
+            ).fetchone()
             if not old:
                 raise ValueError("This transaction no longer exists (it may have been deleted elsewhere). Refresh and try again")
             if side == "sell":
@@ -275,13 +333,25 @@ def save_transaction(data: Dict[str, Any], path: Optional[Path] = None) -> int:
                 elif old["side"] == "sell" and old["symbol"] == symbol and old["lot_allocations"]:
                     old_allocs = _parse_lot_allocations(old["lot_allocations"])
                     old_sum = sum(a["quantity"] for a in (old_allocs or []))
-                    alloc_json = old["lot_allocations"] if old_sum <= quantity + 1e-6 else None
+                    if old_sum > quantity + 1e-6:
+                        if data.get("clear_lot_allocations"):
+                            alloc_json = None
+                        else:
+                            raise ValueError("This sale has explicit lot allocations exceeding the new quantity; re-pair its lots in the Lots modal")
+                    else:
+                        alloc_json = old["lot_allocations"]
                 else:
                     alloc_json = None
             else:
                 alloc_json = None
-            conn.execute("UPDATE transactions SET trade_date=?, symbol=?, side=?, quantity=?, price=?, fee=?, "
-                         "currency=?, note=?, lot_allocations=? WHERE id=?", (*fields, alloc_json, tid))
+            cash_delta = _cash_delta(side, quantity, price, fee) - _cash_delta(
+                old["side"], old["quantity"], old["price"], old["fee"]
+            )
+            conn.execute(
+                "UPDATE transactions SET trade_date=?, trade_time=?, symbol=?, side=?, quantity=?, price=?, fee=?, "
+                "currency=?, note=?, fx_rate_eur=?, lot_allocations=? WHERE id=?",
+                (trade_date, trade_time, symbol, side, quantity, price, fee, "USD", note, fx_rate_eur, alloc_json, tid),
+            )
         else:
             # The same form submitted twice (double click, retry, two tabs) carries the same key.
             if request_id:
@@ -290,9 +360,26 @@ def save_transaction(data: Dict[str, Any], path: Optional[Path] = None) -> int:
                     conn.execute("ROLLBACK")
                     return row["id"]
             alloc_json = json.dumps(allocs) if (side == "sell" and allocs) else None
-            tid = conn.execute("INSERT INTO transactions (trade_date, symbol, side, quantity, price, fee, currency, "
-                               "note, created_at, request_id, lot_allocations) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                               (*fields, datetime.now().isoformat(sep=" ", timespec="seconds"), request_id, alloc_json)).lastrowid
+            cash_delta = _cash_delta(side, quantity, price, fee)
+            tid = conn.execute(
+                "INSERT INTO transactions (trade_date, trade_time, symbol, side, quantity, price, fee, currency, "
+                "note, created_at, request_id, fx_rate_eur, lot_allocations) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    trade_date,
+                    trade_time,
+                    symbol,
+                    side,
+                    quantity,
+                    price,
+                    fee,
+                    "USD",
+                    note,
+                    datetime.now().isoformat(sep=" ", timespec="seconds"),
+                    request_id,
+                    fx_rate_eur,
+                    alloc_json,
+                ),
+            ).lastrowid
         # A sale larger than the position at that date would make the books meaningless.
         positions, problems = compute_holdings(_transactions(conn))
         if problems:
@@ -304,6 +391,15 @@ def save_transaction(data: Dict[str, Any], path: Optional[Path] = None) -> int:
             conn.execute("INSERT INTO watchlist(symbol, note, sort, created_at) VALUES (?, '', ?, ?) "
                          "ON CONFLICT(symbol) DO NOTHING",
                          (symbol, sort, datetime.now().isoformat(sep=" ", timespec="seconds")))
+        if sync_cash and abs(cash_delta) > 1e-9:
+            conn.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
+            crow = conn.execute("SELECT value FROM meta WHERE key = ?", (CASH_KEY,)).fetchone()
+            try:
+                cur_cash = float(crow["value"]) if crow else 0.0
+            except (TypeError, ValueError):
+                cur_cash = 0.0
+            new_cash = max(0.0, round(cur_cash + cash_delta, 2))
+            conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (CASH_KEY, str(new_cash)))
         conn.execute("COMMIT")
         return tid
     except BaseException:
@@ -367,7 +463,7 @@ def remove_watch(symbol: str, path: Optional[Path] = None) -> None:
 
 
 def _transactions(conn) -> List[Dict[str, Any]]:
-    return [dict(r) for r in conn.execute("SELECT * FROM transactions ORDER BY trade_date, id")]
+    return sorted([dict(r) for r in conn.execute("SELECT * FROM transactions")], key=_tx_sort_key)
 
 
 def compute_holdings(txs: List[Dict[str, Any]]):
@@ -384,7 +480,7 @@ def compute_holdings(txs: List[Dict[str, Any]]):
     Buy fees are part of a lot's cost; sell fees reduce that sale's realised gain."""
     pos: Dict[str, Dict[str, Any]] = {}
     problems: List[str] = []
-    for t in sorted(txs, key=lambda x: (x["trade_date"], x["id"])):
+    for t in sorted(txs, key=_tx_sort_key):
         p = pos.setdefault(
             t["symbol"],
             {
@@ -414,13 +510,16 @@ def compute_holdings(txs: List[Dict[str, Any]]):
                 "note": t.get("note") or "",
                 "open_qty": t["quantity"],
                 "closed_qty": 0.0,
+                "_closed_qty": 0.0,
                 "status": "open",
                 "realized_pnl": 0.0,
                 "matches": [],
                 "fifo_open_qty": t["quantity"],
                 "fifo_closed_qty": 0.0,
+                "_fifo_closed_qty": 0.0,
                 "fifo_status": "open",
                 "fifo_realized_pnl": 0.0,
+                "split_factor": 1.0,
             }
             p["buy_orders"].append(bo)
             p["_buy_by_id"][t["id"]] = bo
@@ -450,6 +549,7 @@ def compute_holdings(txs: List[Dict[str, Any]]):
                 ff_fee = t["fee"] * (ftake / t["quantity"]) if t["quantity"] > EPS else 0.0
                 fbo["fifo_realized_pnl"] += ftake * (t["price"] - fbo["unit_cost"]) - ff_fee
                 fbo["fifo_open_qty"] -= ftake
+                fbo["_fifo_closed_qty"] += ftake
                 fifo_left -= ftake
                 if fbo["fifo_open_qty"] < SNAP_EPS:
                     fbo["fifo_open_qty"] = 0.0
@@ -493,6 +593,7 @@ def compute_holdings(txs: List[Dict[str, Any]]):
                         pnl_slice = take * (t["price"] - bo["unit_cost"]) - fee_slice
                         matched_cost += take * bo["unit_cost"]
                         bo["open_qty"] -= take
+                        bo["_closed_qty"] += take
                         if bo["open_qty"] < SNAP_EPS:
                             bo["open_qty"] = 0.0
                         bo["realized_pnl"] += pnl_slice
@@ -525,6 +626,7 @@ def compute_holdings(txs: List[Dict[str, Any]]):
                     pnl_slice = take * (t["price"] - bo["unit_cost"]) - fee_slice
                     matched_cost += take * bo["unit_cost"]
                     bo["open_qty"] -= take
+                    bo["_closed_qty"] += take
                     if bo["open_qty"] < SNAP_EPS:
                         bo["open_qty"] = 0.0
                     bo["realized_pnl"] += pnl_slice
@@ -579,8 +681,27 @@ def compute_holdings(txs: List[Dict[str, Any]]):
                 p["_fifo_orders"] = []
                 p["_cycle_net_cash"] = 0.0
                 for bo in p["buy_orders"]:
+                    bo["_closed_qty"] += bo["open_qty"]
+                    bo["_fifo_closed_qty"] += bo["fifo_open_qty"]
                     bo["open_qty"] = 0.0
                     bo["fifo_open_qty"] = 0.0
+        elif t["side"] == "split":
+            ratio = float(t["price"])
+            if ratio <= 0:
+                problems.append(f"{t['trade_date']} {t['symbol']}: invalid split ratio {ratio:g}")
+                continue
+            if p["quantity"] > EPS:
+                p["quantity"] *= ratio
+                for lot in p["lots"]:
+                    lot[0] *= ratio
+                    lot[1] /= ratio
+                for bo in p["buy_orders"]:
+                    bo["open_qty"] *= ratio
+                    bo["_closed_qty"] *= ratio
+                    bo["fifo_open_qty"] *= ratio
+                    bo["_fifo_closed_qty"] *= ratio
+                    bo["unit_cost"] /= ratio
+                    bo["split_factor"] = bo.get("split_factor", 1.0) * ratio
         elif t["side"] == "dividend":
             p["dividends"] += t["price"] - t["fee"]
             if p["quantity"] > EPS:
@@ -602,13 +723,14 @@ def compute_holdings(txs: List[Dict[str, Any]]):
         p["lots"] = [{"quantity": q, "unit_cost": c} for q, c in p["lots"]]
         for bo in p["buy_orders"]:
             bo["open_qty"] = round(bo["open_qty"], 8)
-            bo["closed_qty"] = round(max(0.0, bo["quantity"] - bo["open_qty"]), 8)
+            bo["closed_qty"] = round(max(0.0, bo.pop("_closed_qty", 0.0)), 8)
             bo["status"] = "closed" if bo["open_qty"] <= SNAP_EPS else ("partial" if bo["closed_qty"] > SNAP_EPS else "open")
             bo["realized_pnl"] = round(bo["realized_pnl"], 4)
             bo["fifo_open_qty"] = round(bo["fifo_open_qty"], 8)
-            bo["fifo_closed_qty"] = round(max(0.0, bo["quantity"] - bo["fifo_open_qty"]), 8)
+            bo["fifo_closed_qty"] = round(max(0.0, bo.pop("_fifo_closed_qty", 0.0)), 8)
             bo["fifo_status"] = "closed" if bo["fifo_open_qty"] <= SNAP_EPS else ("partial" if bo["fifo_closed_qty"] > SNAP_EPS else "open")
             bo["fifo_realized_pnl"] = round(bo["fifo_realized_pnl"], 4)
+            bo["split_factor"] = round(bo.get("split_factor", 1.0), 8)
         p["open_lots_cost"] = sum(bo["open_qty"] * bo["unit_cost"] for bo in p["buy_orders"] if bo["open_qty"] > SNAP_EPS)
         p["open_lots_avg"] = p["open_lots_cost"] / p["quantity"] if p["quantity"] > EPS else None
         p["breakeven_price"] = max(0.0, cycle_net_cash / p["quantity"]) if p["quantity"] > EPS else None
@@ -1685,15 +1807,23 @@ def get_state(force_quotes: bool = False, path: Optional[Path] = None, cached_qu
         print(f"[portfolio] week references skipped: {e}")
         week_refs = {}
     holdings, closed = [], []
-    tot = {"market_value": 0.0, "cost": 0.0, "day_pnl": 0.0, "ref_pnl": 0.0, "close_pnl": 0.0, "realized": 0.0, "dividends": 0.0, "priced": 0,
-           "fifo_cost": 0.0, "fifo_realized": 0.0}
+    tot = {
+        "market_value": 0.0, "cost": 0.0, "day_pnl": 0.0, "ref_pnl": 0.0, "close_pnl": 0.0,
+        "realized": 0.0, "dividends": 0.0, "priced": 0, "fifo_cost": 0.0, "fifo_realized": 0.0,
+        "fees": 0.0, "swing_realized": 0.0, "open_lots_cost": 0.0,
+        "total_cost_all": 0.0, "total_fifo_cost_all": 0.0,
+    }
     for s, p in positions.items():
         tot["realized"] += p["realized"]
         tot["fifo_realized"] += p["fifo_realized"]
         tot["dividends"] += p["dividends"]
+        tot["fees"] += p["fees"]
+        tot["swing_realized"] += p["swing_realized"]
         if p["quantity"] <= EPS:
             closed.append(p)
             continue
+        tot["total_cost_all"] += p["cost"]
+        tot["total_fifo_cost_all"] += p["fifo_cost"]
         q = quotes.get(s) or {}
         price = q.get("price")
         h = {
@@ -1739,9 +1869,11 @@ def get_state(force_quotes: bool = False, path: Optional[Path] = None, cached_qu
             tot["close_pnl"] += h["close_pnl"] or 0.0
             tot["market_value"] += h["market_value"]
             tot["cost"] += p["cost"]
+            tot["open_lots_cost"] += p["open_lots_cost"]
             tot["day_pnl"] += h["day_pnl"] or 0.0          # = ref_pnl
             tot["priced"] += 1
         holdings.append(h)
+    tot["unpriced_count"] = len(holdings) - tot["priced"]
     for h in holdings:
         h["weight"] = h.get("market_value", 0) / tot["market_value"] * 100 if tot["market_value"] > EPS else None
     holdings.sort(key=lambda h: -(h.get("market_value") or 0))
@@ -1760,7 +1892,7 @@ def get_state(force_quotes: bool = False, path: Optional[Path] = None, cached_qu
     sessions = [q.get("session") for q in quotes.values() if q.get("session") and not q.get("stale")]
     session = max(set(sessions), key=sessions.count) if sessions else session_now()
     return {
-        "transactions": sorted(txs, key=lambda t: (t["trade_date"], t["id"]), reverse=True),
+        "transactions": sorted(txs, key=_tx_sort_key, reverse=True),
         "holdings": holdings, "closed": closed, "watchlist": watchlist, "totals": tot, "problems": problems,
         "session": session, "session_label": SESSIONS.get(session, session),
         "refresh_seconds": refresh_interval(session, REFRESH_SECONDS),
@@ -1768,8 +1900,16 @@ def get_state(force_quotes: bool = False, path: Optional[Path] = None, cached_qu
         "next_session_in": seconds_until_next_session() if refresh_interval(session, REFRESH_SECONDS) is None else None,
         "us_time": datetime.now(US_EAST).strftime("%H:%M"), "usd_cny": _usd_cny(),
         "tx_types": TX_TYPES, "server_time": time.time(), "refreshing": refreshing, "cash": get_cash(path),
+        "backup": backup.last_backup(),
         "global": global_markets.global_state(path, background=background_refresh),
         # the user's indices (Holdings page module), refreshed as often as the holdings (60 s when closed)
         "indices": global_markets.indices_live(path, max_age=refresh_interval(session, REFRESH_SECONDS) or 60,
                                                background=background_refresh),
     }
+
+
+DUST_VALUE = 5.0  # USD; a position worth less is not followed (e.g. fractional leftover shares)
+
+
+def followed(state: Dict[str, Any]) -> List[Dict[str, Any]]:
+    return [h for h in state.get("holdings") or [] if (h.get("market_value") or 0) >= DUST_VALUE]

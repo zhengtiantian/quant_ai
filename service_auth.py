@@ -110,6 +110,14 @@ def get_token() -> str | None:
         return _token
 
 
+def invalidate() -> None:
+    """Drop the cached token immediately (e.g. after a 401 or Keycloak restart)."""
+    global _token, _expires_at
+    with _lock:
+        _token = None
+        _expires_at = 0.0
+
+
 def auth_headers() -> dict[str, str]:
     tok = get_token()
     return {"Authorization": f"Bearer {tok}"} if tok else {}

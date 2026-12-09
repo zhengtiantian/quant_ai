@@ -145,85 +145,36 @@ class PortfolioCheckTests(unittest.TestCase):
     }
 
     def test_position_over_the_weight_limit_is_flagged(self):
-        findings = pa._portfolio_checks(self.HOLDINGS, [])
+        findings = pa._portfolio_checks(self.HOLDINGS)
         weights = [f for f in findings if f["check"] == "position_weight"]
-        self.assertEqual(2, len(weights), "both exceed the 5% limit")
+        self.assertEqual(1, len(weights), "only AMD exceeds the 30% real-portfolio cap")
         self.assertEqual("high", weights[0]["severity"], "41.9% is past the concentration bar")
         self.assertEqual("AMD", weights[0]["symbol"])
 
     def test_holdings_within_the_limit_produce_no_weight_finding(self):
-        small = {"holdings": [{"symbol": "AAPL", "weightPct": 3.0}],
+        small = {"holdings": [{"symbol": "AAPL", "weightPct": 12.0}],
                  "totals": {"holdingsValue": 1000, "totalValue": 50000}}
-        findings = pa._portfolio_checks(small, [])
+        findings = pa._portfolio_checks(small)
         self.assertEqual([], [f for f in findings if f["check"] == "position_weight"])
 
-    # 85% invested. The class-level HOLDINGS is only 49.9% invested, which is below the
-    # 60% bar on purpose — that portfolio should not trip this check.
-    HEAVILY_INVESTED = {
-        "holdings": [{"symbol": "AMD", "weightPct": 85.0}],
-        "totals": {"holdingsValue": 42500, "totalValue": 50000},
-    }
-
-    def test_risk_off_regime_with_high_exposure_is_flagged(self):
-        signals = [{"symbol": "MA", "regimeLabel": "RISK_OFF"}]
-        findings = pa._portfolio_checks(self.HEAVILY_INVESTED, signals)
-        self.assertTrue(any(f["check"] == "regime_exposure" for f in findings))
-
-    def test_moderate_exposure_in_risk_off_is_not_flagged(self):
-        signals = [{"symbol": "MA", "regimeLabel": "RISK_OFF"}]
-        findings = pa._portfolio_checks(self.HOLDINGS, signals)  # 49.9% invested
-        self.assertFalse(any(f["check"] == "regime_exposure" for f in findings))
-
-    def test_risk_on_regime_does_not_flag_exposure(self):
-        signals = [{"symbol": "MA", "regimeLabel": "RISK_ON"}]
-        findings = pa._portfolio_checks(self.HEAVILY_INVESTED, signals)
-        self.assertFalse(any(f["check"] == "regime_exposure" for f in findings))
-
-    def test_no_overlap_with_ranked_signals_is_flagged(self):
-        signals = [{"symbol": "MA"}, {"symbol": "LRCX"}]
-        findings = pa._portfolio_checks(self.HOLDINGS, signals)
-        self.assertTrue(any(f["check"] == "signal_alignment" for f in findings))
-
-    def test_overlap_with_ranked_signals_is_not_flagged(self):
-        signals = [{"symbol": "AMD"}, {"symbol": "LRCX"}]
-        findings = pa._portfolio_checks(self.HOLDINGS, signals)
-        self.assertFalse(any(f["check"] == "signal_alignment" for f in findings))
-
     def test_empty_portfolio_yields_no_findings(self):
-        self.assertEqual([], pa._portfolio_checks({"holdings": [], "totals": {}}, []))
-        self.assertEqual([], pa._portfolio_checks(None, []))
+        self.assertEqual([], pa._portfolio_checks({"holdings": [], "totals": {}}))
+        self.assertEqual([], pa._portfolio_checks(None))
 
 
 class DecisionSelectionTests(unittest.TestCase):
 
-    POSITIONS = [
-        {"symbol": "AMD", "status": "closed", "exit_date": "2026-07-17",
-         "exit_trigger": "stop_loss", "exit_return": -0.1114, "days_held": 5},
-        {"symbol": "NFLX", "status": "closed", "exit_date": "2026-07-16",
-         "exit_trigger": "score_below_exit", "exit_return": 0.007, "days_held": 3},
-        {"symbol": "MA", "status": "open", "entry_date": "2026-07-20"},
-    ]
-
-    def test_only_closed_positions_are_reviewed_newest_first(self):
-        out = pa._recent_exits(self.POSITIONS, 5)
-        self.assertEqual(["AMD", "NFLX"], [d["symbol"] for d in out])
-        self.assertEqual("stop_loss", out[0]["reason"])
-        self.assertEqual(-11.14, out[0]["realisedReturnPct"])
-
-    def test_limit_is_respected(self):
-        self.assertEqual(1, len(pa._recent_exits(self.POSITIONS, 1)))
-
-    def test_camel_case_field_names_are_also_accepted(self):
-        """The API serves camelCase; mongo stores snake_case. Both must parse."""
-        camel = [{"symbol": "AMD", "status": "closed", "exitDate": "2026-07-17",
-                  "exitTrigger": "stop_loss", "exitReturn": -0.1114, "daysHeld": 5}]
-        out = pa._recent_exits(camel, 5)
-        self.assertEqual("stop_loss", out[0]["reason"])
-        self.assertEqual(-11.14, out[0]["realisedReturnPct"])
-
-    def test_non_list_input_is_survivable(self):
-        self.assertEqual([], pa._recent_exits(None, 5))
-        self.assertEqual([], pa._recent_exits({"error": "unavailable"}, 5))
+    def test_real_decisions_prioritises_action_and_weights(self):
+        holdings = {
+            "holdings": [
+                {"symbol": "AMD", "weightPct": 41.9, "dayChangePct": -4.0, "unrealisedPnlPct": -10.0, "price": 120.0},
+                {"symbol": "AAPL", "weightPct": 8.0, "dayChangePct": 0.5, "unrealisedPnlPct": 3.0, "price": 220.0},
+            ]
+        }
+        da = {"actions": [{"symbol": "AAPL", "action": "trim", "headline": "Trim AAPL", "orders": []}]}
+        out = pa._real_decisions(holdings, da, limit=5)
+        self.assertEqual([d["symbol"] for d in out], ["AAPL", "AMD"])
+        self.assertEqual(out[0]["action"], "trim")
 
 
 if __name__ == "__main__":

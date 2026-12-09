@@ -60,10 +60,21 @@ class DueTest(unittest.TestCase):
         late_oct = datetime(2026, 10, 27, 0, 30, tzinfo=DUB)            # Europe on GMT, US still on EDT
         self.assertEqual(briefs.due_session("us", late_oct), "2026-10-26")
 
+    def test_us_holiday_and_early_close_schedule(self):
+        # Thanksgiving 2026-11-26 is a full US holiday -> Wednesday's brief stays due until Friday's open
+        self.assertEqual(briefs.due_session("us", datetime(2026, 11, 26, 21, 0, tzinfo=NY)), "2026-11-25")
+        # Day after Thanksgiving 2026-11-27 closes early at 13:00 ET, post ends 17:00 ET -> brief due at 17:05 ET
+        self.assertIsNone(briefs.due_session("us", datetime(2026, 11, 27, 17, 4, tzinfo=NY)))
+        self.assertEqual(briefs.due_session("us", datetime(2026, 11, 27, 17, 5, tzinfo=NY)), "2026-11-27")
+
 
 class ParseTest(unittest.TestCase):
-    def test_blocks_and_sources(self):
-        p = briefs.parse_reply("preamble\n" + REPLY)
+    def test_blocks_and_sources_deduped(self):
+        dup_reply = REPLY.replace(
+            "- [CNBC](https://www.cnbc.com/y)",
+            "- [CNBC](https://www.cnbc.com/y)\n- [Reuters dup](https://www.reuters.com/x)",
+        )
+        p = briefs.parse_reply("preamble\n" + dup_reply)
         self.assertEqual(p["headline_en"], "Chips lead a broad Asian sell-off")
         self.assertIn("## 一句话结论", p["body_zh"])
         self.assertEqual([s["url"] for s in p["sources"]], ["https://www.reuters.com/x", "https://www.cnbc.com/y"])
@@ -138,12 +149,58 @@ class GenerateTest(unittest.TestCase):
         conn.close()
         self.assertEqual(tuple(row), ("failed", "sorry, no"))
 
-    def test_list_is_newest_first(self):
+    def test_list_is_newest_first_excludes_legacy_and_searches(self):
         with self.claude():
             briefs.generate("asia_europe", "2026-10-21", path=self.path)
-            briefs.generate("us", "2026-10-22", path=self.path)
+            briefs.generate("us", "2026-10-22", topic="NVDA", path=self.path)
+        conn = briefs._conn(self.path)
+        conn.execute("INSERT INTO briefs(kind, session_date, topic, status, headline_zh) VALUES ('advisor', '2026-10-23', '', 'done', 'old advisor')")
+        conn.commit()
+        conn.close()
         self.assertEqual([b["session_date"] for b in briefs.list_briefs(path=self.path)], ["2026-10-22", "2026-10-21"])
+        self.assertEqual(len(briefs.list_briefs(include_legacy=True, path=self.path)), 3)
         self.assertEqual(len(briefs.list_briefs("us", path=self.path)), 1)
+        self.assertEqual(len(briefs.list_briefs(q="nvda", path=self.path)), 1)
+        self.assertEqual(len(briefs.list_briefs(q="nonexistent_kw", path=self.path)), 0)
+
+    def test_reap_stale_running_and_rate_limit_backoff(self):
+        conn = briefs._conn(self.path)
+        now = 1_800_000_000.0
+        conn.execute("INSERT INTO briefs(kind, session_date, topic, status, attempts, started_at) VALUES ('outlook', '2026-11-10', '', 'running', 3, ?)",
+                     (now - briefs.STALE_RUNNING - 10,))
+        conn.commit()
+        conn.close()
+        self.assertEqual(briefs.reap_stale_running(self.path, now=now), 1)
+        row = briefs.list_briefs("outlook", path=self.path)[0]
+        self.assertEqual(row["status"], "failed")
+
+        # Rate limit with explicit reset waits until reset_ts instead of burning 3 rapid attempts
+        ref = datetime(2026, 12, 7, 13, 0, tzinfo=DUB).timestamp()
+        err = "RuntimeError: claude error: You've hit your 5-hour limit · resets 5:30pm (Europe/Dublin)"
+        reset_ts = briefs._parse_rate_limit_reset(err, ref)
+        self.assertIsNotNone(reset_ts)
+        conn = briefs._conn(self.path)
+        conn.execute(
+            "INSERT INTO briefs(kind, session_date, topic, status, attempts, finished_at, error) VALUES ('us', '2026-12-07', '', 'failed', 1, ?, ?)",
+            (ref, err),
+        )
+        conn.commit()
+        conn.close()
+        with mock.patch.object(briefs.time, "time", return_value=ref + 30 * 60):  # >20m RETRY_AFTER, still before 17:30
+            self.assertFalse(briefs._claim("us", "2026-12-07", "", "schedule", False, self.path))
+        with mock.patch.object(briefs.time, "time", return_value=reset_ts + 5):
+            self.assertTrue(briefs._claim("us", "2026-12-07", "", "schedule", False, self.path))
+
+    def test_build_prompt_includes_calibration_and_existing_calls(self):
+        prompt = briefs.build_prompt(
+            "outlook", "2026-12-08", {"macro": {}},
+            calibration_note="T+2+: hit 35% vs conf 63% [OVERCONFIDENT]",
+            existing_calls=[{"symbol": "NVDA", "target_date": "2026-12-08", "op": "<=", "threshold": -3.0}],
+        )
+        self.assertIn("CALIBRATION FEEDBACK", prompt)
+        self.assertIn("T+2+: hit 35%", prompt)
+        self.assertIn("ALREADY PREDICTED TODAY", prompt)
+        self.assertIn("NVDA on 2026-12-08", prompt)
 
 
 class FlashTest(unittest.TestCase):
@@ -157,9 +214,15 @@ class FlashTest(unittest.TestCase):
         p.start()
         self.addCleanup(p.stop)
 
-    def moves(self, *syms):
-        return [{"symbol": s, "name": s, "group": "chips", "session": "post", "price": 1, "regular_close": 1.1, "move_pct": -7.4}
-                for s in syms]
+    def moves(self, *items):
+        out = []
+        for idx, it in enumerate(items):
+            if isinstance(it, tuple):
+                s, grp, pct = it
+            else:
+                s, grp, pct = it, f"grp{idx}", -7.4
+            out.append({"symbol": s, "name": s, "group": grp, "session": "post", "price": 1, "regular_close": 1.1, "move_pct": pct})
+        return out
 
     def test_one_flash_per_company_and_day_within_the_cap(self):
         with mock.patch.object(briefs.portfolio, "session_now", return_value="post"), \
@@ -172,6 +235,28 @@ class FlashTest(unittest.TestCase):
             self.assertEqual(len(briefs.check_flash(self.path)), 1)             # cap of 3 reached
         topics = sorted(b["topic"] for b in briefs.list_briefs("flash", path=self.path))
         self.assertEqual(topics, ["A", "KLAC", "LRCX"])
+
+    def test_sector_flash_consolidation_and_overnight_trigger(self):
+        peers = self.moves(("NVDA", "AI chips", -5.5), ("AMD", "AI chips", -5.2), ("MU", "memory", -5.1), ("TSLA", "EV / AI capex", -9.0))
+        with mock.patch.object(briefs.portfolio, "session_now", return_value="overnight"), \
+             mock.patch.object(briefs.events, "big_moves", return_value=peers):
+            rids = briefs.check_flash(self.path)
+            self.assertEqual(len(rids), 2)                                       # 1 consolidated semi + 1 TSLA
+            self.assertEqual(briefs.check_flash(self.path), [])                 # covered peers (AMD/MU) not re-triggered
+        topics = sorted(b["topic"] for b in briefs.list_briefs("flash", path=self.path))
+        self.assertEqual(topics, ["NVDA+AMD+MU", "TSLA"])
+
+    def test_retry_brief_validates_and_enqueues(self):
+        with self.assertRaises(ValueError):
+            briefs.retry_brief(9999, path=self.path)
+        with mock.patch.object(briefs, "_enqueue", return_value=True) as enq:
+            conn = briefs._conn(self.path)
+            conn.execute("INSERT INTO briefs(kind, session_date, topic, status, error) VALUES ('us', '2026-12-04', '', 'failed', 'timeout')")
+            rid = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+            conn.commit()
+            conn.close()
+            self.assertTrue(briefs.retry_brief(rid, path=self.path))
+            enq.assert_called_once()
 
     def test_no_flash_check_during_regular_hours(self):
         with mock.patch.object(briefs.portfolio, "session_now", return_value="regular"), \

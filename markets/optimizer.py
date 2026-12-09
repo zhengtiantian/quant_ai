@@ -22,8 +22,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 import numpy as np
 
-from . import portfolio as pf
-from . import risk_budget
+from . import risk_budget, risk_rules
 from .lot_advisor import SEMI_MEMORY_CLUSTER
 from .risk_rules import MAX_CLUSTER_PCT, MAX_SYMBOL_PCT, MIN_CASH_PCT
 
@@ -32,32 +31,72 @@ SHRINK = 0.2
 MIN_BARS = 60
 
 
-def covariance(symbols: List[str], chart_fn: Optional[Callable] = None, path=None) -> Optional[np.ndarray]:
-    """Annualised covariance of daily returns over the dates every symbol has, or None if too few."""
-    closes: Dict[str, Dict[str, float]] = {}
-    for s in symbols:
-        candles = (chart_fn or pf.get_chart)(s, "6m", path).get("candles") or []
-        closes[s] = {c["time"]: float(c["close"]) for c in candles if not c.get("partial") and c.get("close")}
-    common = sorted(set.intersection(*(set(v) for v in closes.values()))) if closes else []
-    if len(common) < MIN_BARS:
-        return None
-    px = np.array([[closes[s][d] for s in symbols] for d in common])
-    rets = np.diff(np.log(px), axis=0)
+def covariance_detail(
+    symbols: List[str],
+    chart_fn: Optional[Callable] = None,
+    path=None,
+    cluster_symbols: Optional[set] = None,
+) -> tuple[Optional[np.ndarray], List[str]]:
+    """Annualised covariance of daily returns over common dates (with SOXX/SPY proxy for short histories)."""
+    rets, proxies = risk_budget.aligned_returns_with_proxy(
+        symbols, min_bars=MIN_BARS, chart_fn=chart_fn, path=path, cluster_symbols=cluster_symbols
+    )
+    if rets is None or len(rets) < 2:
+        return None, []
     cov = np.cov(rets, rowvar=False) * 252
     cov = np.atleast_2d(cov)
-    return (1 - SHRINK) * cov + SHRINK * np.diag(np.diag(cov))
+    return (1 - SHRINK) * cov + SHRINK * np.diag(np.diag(cov)), proxies
 
 
-def plan(ex: Dict[str, Any], prices: Dict[str, float], cov: Optional[np.ndarray],
-         day_cov: Optional[np.ndarray] = None, budget_usd: Optional[float] = None) -> Dict[str, Any]:
+def covariance(symbols: List[str], chart_fn: Optional[Callable] = None, path=None) -> Optional[np.ndarray]:
+    """Annualised covariance of daily returns over the dates every symbol has, or None if too few."""
+    cov, _ = covariance_detail(symbols, chart_fn=chart_fn, path=path)
+    return cov
+
+
+def _profitable_lots(holding: Optional[Dict[str, Any]], px: float, limit: int = 3) -> List[Dict[str, Any]]:
+    if not holding or px <= 0:
+        return []
+    out: List[Dict[str, Any]] = []
+    for b in holding.get("buy_orders") or []:
+        if b.get("status") == "closed":
+            continue
+        oq = float(b.get("open_qty") or 0.0)
+        uc = float(b.get("unit_cost") or 0.0)
+        if oq > 1e-8 and px > uc + 1e-6:
+            out.append({
+                "buy_id": int(b["id"]),
+                "trade_date": b["trade_date"],
+                "unit_cost": round(uc, 4),
+                "open_qty": round(oq, 6),
+                "pnl_per_share": round(px - uc, 2),
+            })
+    out.sort(key=lambda item: (-item["pnl_per_share"], item["unit_cost"], item["buy_id"]))
+    return out[:limit]
+
+
+def plan(
+    ex: Dict[str, Any],
+    prices: Dict[str, float],
+    cov: Optional[np.ndarray],
+    day_cov: Optional[np.ndarray] = None,
+    budget_usd: Optional[float] = None,
+    holdings_by_sym: Optional[Dict[str, Dict[str, Any]]] = None,
+    proxy_symbols: Optional[List[str]] = None,
+) -> Dict[str, Any]:
     """Dollars (and whole shares) to sell per holding so every cap holds, chosen by risk; then, with a
     daily covariance and a budget, until a 1-in-20 bad day loses no more than the budget."""
+    max_sym = float(ex.get("max_symbol_pct", MAX_SYMBOL_PCT))
+    max_cls = float(ex.get("max_cluster_pct", MAX_CLUSTER_PCT))
+    min_cash = float(ex.get("min_cash_pct", MIN_CASH_PCT))
+    cluster_set = set(ex.get("cluster_symbols") if ex.get("cluster_symbols") is not None else SEMI_MEMORY_CLUSTER)
+
     syms = list(ex["mv"])
     v = np.array([ex["mv"][s] for s in syms], float)
     total, cash = float(ex["total"]), float(ex["cash"])
     sell = np.zeros(len(syms))
-    in_cluster = np.array([s in SEMI_MEMORY_CLUSTER for s in syms])
-    sym_cap = MAX_SYMBOL_PCT / 100 * total
+    in_cluster = np.array([s in cluster_set for s in syms], dtype=bool)
+    sym_cap = max_sym / 100 * total
     sell += np.maximum(v - sym_cap, 0.0)                                       # 1. each stock's own excess
 
     def variance(held):
@@ -75,10 +114,10 @@ def plan(ex: Dict[str, Any], prices: Dict[str, float], cov: Optional[np.ndarray]
         return int(np.argmax(np.where(left, grad, -np.inf)))
 
     def need_cluster():
-        return max(0.0, float(((v - sell) * in_cluster).sum()) - MAX_CLUSTER_PCT / 100 * total)
+        return max(0.0, float(((v - sell) * in_cluster).sum()) - max_cls / 100 * total)
 
     def need_cash():
-        return max(0.0, MIN_CASH_PCT / 100 * total - cash - float(sell.sum()))
+        return max(0.0, min_cash / 100 * total - cash - float(sell.sum()))
 
     for need, mask in ((need_cluster, in_cluster), (need_cash, np.ones(len(syms), bool))):
         while need() > 1e-6:
@@ -98,38 +137,76 @@ def plan(ex: Dict[str, Any], prices: Dict[str, float], cov: Optional[np.ndarray]
             sell[i] += min(STEP_USD, held[i])
 
     held_after = v - sell
+    exec_sell = np.zeros(len(syms))
     vol = lambda h: math.sqrt(variance(h)) / total * 100 if cov is not None and total > 0 else None
-    rows = {}
+    rows: Dict[str, Dict[str, Any]] = {}
     for i, s in enumerate(syms):
         if sell[i] > 0.5:
             px = prices.get(s) or 0.0
             whole = sell[i] >= v[i] - 1.0                      # the whole holding: its exact (fractional) quantity
             shares = (round(v[i] / px, 4) if whole else min(int(math.ceil(sell[i] / px)), int(math.floor(v[i] / px + 1e-9)))) if px > 0 else None
-            rows[s] = {"usd": round(float(sell[i]), 2), "shares": shares, "all": bool(whole),
-                       "weight_before": round(v[i] / total * 100, 1), "weight_after": round(held_after[i] / total * 100, 1)}
+            exec_usd = min(v[i], float(shares) * px) if (shares is not None and px > 0) else float(sell[i])
+            exec_sell[i] = exec_usd
+            row_obj: Dict[str, Any] = {
+                "usd": round(float(sell[i]), 2),
+                "exec_usd": round(float(exec_usd), 2),
+                "shares": shares,
+                "all": bool(whole),
+                "weight_before": round(v[i] / total * 100, 1),
+                "weight_after": round(held_after[i] / total * 100, 1),
+            }
+            if holdings_by_sym is not None:
+                lots = _profitable_lots(holdings_by_sym.get(s), px)
+                if lots:
+                    row_obj["suggested_lots"] = lots
+            rows[s] = row_obj
+
+    exec_held_after = np.maximum(0.0, v - exec_sell)
     contrib = {}
     if cov is not None and variance(v) > 0:
         rc = v * (cov @ v) / variance(v) * 100
         contrib = {s: round(float(rc[i]), 1) for i, s in enumerate(syms)}
     loss_after = risk_budget.day_loss(held_after, day_cov)
-    return {"sell": rows, "total_usd": round(float(sell.sum()), 2), "risk_model": cov is not None,
-            "budget_usd": None if not budget_usd else round(budget_usd, 2),
-            "bad_day_loss_before": None if loss_before is None else round(loss_before, 2),
-            "bad_day_loss_after": None if loss_after is None else round(loss_after, 2),
-            "vol_before_pct": None if vol(v) is None else round(vol(v), 1),
-            "vol_after_pct": None if vol(held_after) is None else round(vol(held_after), 1),
-            "risk_share_before": contrib,
-            "cluster_after_pct": round(float((held_after * in_cluster).sum()) / total * 100, 1) if total > 0 else 0.0,
-            "cash_after_pct": round((cash + float(sell.sum())) / total * 100, 1) if total > 0 else 0.0}
+    exec_loss_after = risk_budget.day_loss(exec_held_after, day_cov)
+    return {
+        "sell": rows,
+        "total_usd": round(float(sell.sum()), 2),
+        "exec_total_usd": round(float(exec_sell.sum()), 2),
+        "risk_model": cov is not None,
+        "proxy_symbols": list(proxy_symbols or []),
+        "budget_usd": None if not budget_usd else round(budget_usd, 2),
+        "bad_day_loss_before": None if loss_before is None else round(loss_before, 2),
+        "bad_day_loss_after": None if loss_after is None else round(loss_after, 2),
+        "exec_bad_day_loss_after": None if exec_loss_after is None else round(exec_loss_after, 2),
+        "vol_before_pct": None if vol(v) is None else round(vol(v), 1),
+        "vol_after_pct": None if vol(held_after) is None else round(vol(held_after), 1),
+        "risk_share_before": contrib,
+        "cluster_after_pct": round(float((held_after * in_cluster).sum()) / total * 100, 1) if total > 0 else 0.0,
+        "cash_after_pct": round((cash + float(sell.sum())) / total * 100, 1) if total > 0 else 0.0,
+        "exec_cluster_after_pct": round(float((exec_held_after * in_cluster).sum()) / total * 100, 1) if total > 0 else 0.0,
+        "exec_cash_after_pct": round((cash + float(exec_sell.sum())) / total * 100, 1) if total > 0 else 0.0,
+    }
 
 
 def build(state: Dict[str, Any], ex: Dict[str, Any], chart_fn: Optional[Callable] = None, path=None) -> Dict[str, Any]:
     prices = {h["symbol"]: float((h.get("quote") or {}).get("price") or 0.0) for h in state.get("holdings") or []}
+    holdings_by_sym = {h["symbol"]: h for h in state.get("holdings") or []}
     syms = [s for s in ex["mv"] if ex["mv"][s] > 0]
+    cluster_set = set(ex.get("cluster_symbols") if ex.get("cluster_symbols") is not None else SEMI_MEMORY_CLUSTER)
+    settings = risk_rules.get_settings(path)
+    budget_pct = float(settings.get("budget_pct", risk_budget.BUDGET_PCT))
+    cov_proxies: List[str] = []
+    day_proxies: List[str] = []
     try:
-        cov = covariance(syms, chart_fn, path) if syms else None
-        day_cov = risk_budget.ewma_cov(syms, chart_fn, path) if syms else None
+        if syms:
+            cov, cov_proxies = covariance_detail(syms, chart_fn, path, cluster_symbols=cluster_set)
+            day_cov, day_proxies = risk_budget.ewma_cov_detail(syms, chart_fn, path, cluster_symbols=cluster_set)
+        else:
+            cov = day_cov = None
     except Exception:  # noqa: BLE001 - no bars: the plan falls back to selling the largest first
         cov = day_cov = None
     sub = {**ex, "mv": {s: ex["mv"][s] for s in syms}}
-    return plan(sub, prices, cov, day_cov, risk_budget.BUDGET_PCT / 100 * ex["total"])
+    proxy_union = sorted(set(cov_proxies) | set(day_proxies))
+    res = plan(sub, prices, cov, day_cov, budget_pct / 100 * ex["total"], holdings_by_sym=holdings_by_sym, proxy_symbols=proxy_union)
+    res["budget_pct"] = budget_pct
+    return res

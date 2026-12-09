@@ -22,11 +22,8 @@ EXPECTED_TOOLS = {
     "search_news",
     "get_stock_features",
     "get_feature_history",
-    "get_latest_signals",
-    "get_positions",
     "get_my_holdings",
     "get_my_transactions",
-    "get_performance",
     "list_symbols",
     "get_market_weather",
     "get_catalysts",
@@ -42,10 +39,7 @@ EXPECTED_TOOLS = {
 CALL_CHECKS = [
     ("get_news_sentiment", {"symbol": "AAPL", "days": 30}, "avgsentiment"),
     ("get_stock_features", {"symbol": "AAPL"}, "latestfeatures"),
-    ("get_latest_signals", {"limit": 3}, "compositescore"),
     ("list_symbols", {}, "aapl"),
-    ("get_positions", {}, "symbol"),
-    ("get_performance", {}, "sharpe"),
     # Answers with totals even when the user has recorded no trades yet.
     ("get_my_holdings", {}, "totals"),
     ("get_my_transactions", {}, "["),

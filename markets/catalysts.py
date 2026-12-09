@@ -1,4 +1,4 @@
-"""Three-layer upcoming catalyst collector, per-stock impact mapper, and AI query engine.
+"""Three-layer upcoming catalyst collector and per-stock impact mapper.
 
 Covers both My Holdings and Watchlist across three complementary layers:
   - Layer 1 (`L1_calendar`): Deterministic structured schedules — Nasdaq & Finnhub earnings
@@ -41,7 +41,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 from zoneinfo import ZoneInfo
 
-from . import advisor, events
+from . import events, news_store
 from . import portfolio as pf
 from .config import DATA_DIR, DB_PATH, connect_db
 
@@ -55,8 +55,43 @@ SEC_FILINGS_TTL = 4 * 3600
 L2_INTERVAL = 6 * 3600          # refresh Layer 2 extraction every 6 hours
 L3_INTERVAL = 20 * 3600         # refresh Layer 3 web sweep once per weekday (~20h cooldown)
 L3_AT_DUBLIN = dtime(12, 30)
+L2_STALE_DAYS = 14              # drop unrefreshed L2 rows older than 14 days when a newer run completes
+L3_STALE_DAYS = 14              # drop unrefreshed L3 rows older than 14 days when a newer sweep completes
+FEED_CACHE_TTL = 45.0           # short in-process TTL so per-symbol callers don't recompute L1+dedupe N times
 
 PURE_ETFS = {"SPY", "QQQ", "VOO", "IVV", "IWM", "DIA", "SMH", "SOXX", "XLK", "XLF", "XLE", "XLV"}
+
+SEC_ROUTINE_ONLY_ITEMS = {"2.02", "5.03", "5.07", "7.01", "8.01", "9.01"}
+SEC_CRITICAL_ITEMS = {"1.01", "1.02", "1.03", "1.05", "2.01", "2.05", "2.06", "4.02", "5.01"}
+
+LOW_QUALITY_DOMAINS = {
+    "5wpr.com",
+    "opencurious.com",
+    "fool.com",
+    "insidermonkey.com",
+    "investorplace.com",
+    "247wallst.com",
+}
+
+CLICKBAIT_TITLE_RE = re.compile(
+    r"\b(?:"
+    r"should you buy|stocks? to buy|could be a huge day|what to watch|key metric to watch|"
+    r"better buy|top \d+ .* stocks?|millionaire[- ]maker|is [a-z0-9.\-]+ a buy|"
+    r"why .* stock (?:fell|rose|jumped|dropped|plunged|soared|is up|is down)|"
+    r"here'?s why|price prediction|wall street analysts think|"
+    r"report will tell|before (?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)"
+    r")\b",
+    re.I,
+)
+
+EARNINGS_NOISE_RE = re.compile(
+    r"\b(?:"
+    r"earnings|q[1-4]\s+(?:results?|earnings|report)|financial results|quarterly results|"
+    r"reports?\s+(?:on|in|next|this)|when .* reports?|before .* reports?|"
+    r"ahead of .* (?:earnings|report|results)|report will tell|what to watch when .* reports?"
+    r")\b|财报|季报|业绩|股价.*反转",
+    re.I,
+)
 
 SEC_HEADERS = {
     "User-Agent": "QuantTradePortfolio/1.0 (personal-research@quant.local)",
@@ -159,6 +194,30 @@ OFFICIAL_MACRO_SCHEDULE: List[Dict[str, Any]] = [
      "event": "FOMC Rate Decision & SEP Dot Plot",
      "note_zh": "美联储3月利率决议 + 点阵图",
      "note_en": "March FOMC rate decision and SEP dot plot"},
+    {"date": "2027-04-28", "country": "United States", "gmt": "18:00",
+     "event": "FOMC Interest Rate Decision",
+     "note_zh": "美联储4月利率决议与政策声明",
+     "note_en": "April FOMC rate decision and policy statement"},
+    {"date": "2027-06-09", "country": "United States", "gmt": "18:00",
+     "event": "FOMC Rate Decision & SEP Dot Plot",
+     "note_zh": "美联储6月利率决议 + 点阵图",
+     "note_en": "June FOMC rate decision and SEP dot plot"},
+    {"date": "2027-07-28", "country": "United States", "gmt": "18:00",
+     "event": "FOMC Interest Rate Decision",
+     "note_zh": "美联储7月利率决议与政策声明",
+     "note_en": "July FOMC rate decision and policy statement"},
+    {"date": "2027-09-15", "country": "United States", "gmt": "18:00",
+     "event": "FOMC Rate Decision & SEP Dot Plot",
+     "note_zh": "美联储9月利率决议 + 点阵图",
+     "note_en": "September FOMC rate decision and SEP dot plot"},
+    {"date": "2027-10-27", "country": "United States", "gmt": "18:00",
+     "event": "FOMC Interest Rate Decision",
+     "note_zh": "美联储10月利率决议与政策声明",
+     "note_en": "October FOMC rate decision and policy statement"},
+    {"date": "2027-12-08", "country": "United States", "gmt": "19:00",
+     "event": "FOMC Rate Decision & SEP Dot Plot",
+     "note_zh": "美联储12月利率决议 + 点阵图",
+     "note_en": "December FOMC rate decision and SEP dot plot"},
 ]
 
 # Verified semiconductor, AI & cloud conferences / investor summits (exact official dates & URLs).
@@ -282,11 +341,11 @@ SECTOR_GROUPS: Dict[str, Tuple[str, str, Set[str]]] = {
     ),
     "memory_storage": (
         "HBM / 存储与数据盘", "Memory (HBM/DRAM) & storage",
-        {"SKHY", "MU", "STX", "WDC", "NVDA", "TSM"},
+        {"SKHY", "MU", "STX", "WDC", "SNDK", "NVDA", "TSM"},
     ),
     "hyperscale_capex": (
         "云厂商 AI Capex 链", "Hyperscaler AI capex & cloud",
-        {"GOOGL", "MSFT", "AMZN", "META", "ORCL", "NVDA", "AVGO", "TSM", "SKHY", "STX", "INTC"},
+        {"GOOGL", "MSFT", "AMZN", "META", "ORCL", "NVDA", "AVGO", "TSM", "SKHY", "STX", "INTC", "ANT"},
     ),
     "consumer_silicon": (
         "终端硬件与芯片链", "Consumer hardware & silicon",
@@ -294,7 +353,7 @@ SECTOR_GROUPS: Dict[str, Tuple[str, str, Set[str]]] = {
     ),
     "enterprise_ai": (
         "企业级 AI 与软件", "Enterprise AI & cloud software",
-        {"PLTR", "ORCL", "MSFT", "GOOGL", "AMZN", "META"},
+        {"PLTR", "ORCL", "MSFT", "GOOGL", "AMZN", "META", "ANT"},
     ),
     "crypto_risk": (
         "加密资产与高Beta风偏", "Crypto & high-beta liquidity",
@@ -306,6 +365,74 @@ SECTOR_GROUPS: Dict[str, Tuple[str, str, Set[str]]] = {
     ),
 }
 
+COMPANY_ALIASES: Dict[str, Tuple[str, ...]] = {
+    "NVDA": ("nvda", "nvidia", "英伟达"),
+    "AMD": ("amd", "advanced micro", "超威"),
+    "AVGO": ("avgo", "broadcom", "博通"),
+    "TSM": ("tsm", "tsmc", "taiwan semiconductor", "台积电"),
+    "INTC": ("intc", "intel", "英特尔"),
+    "SKHY": ("skhy", "sk hynix", "hynix", "海力士"),
+    "MU": ("micron", "美光"),
+    "STX": ("stx", "seagate", "希捷"),
+    "WDC": ("wdc", "western digital", "西部数据"),
+    "SNDK": ("sndk", "sandisk", "闪迪"),
+    "ASML": ("asml", "阿斯麦"),
+    "GOOGL": ("googl", "goog", "google", "alphabet", "waymo", "谷歌"),
+    "MSFT": ("msft", "microsoft", "azure", "微软"),
+    "AMZN": ("amzn", "amazon", "aws", "亚马逊"),
+    "META": ("meta", "facebook", "instagram", "whatsapp"),
+    "AAPL": ("aapl", "apple", "iphone", "苹果"),
+    "TSLA": ("tsla", "tesla", "fsd", "robotaxi", "特斯拉"),
+    "PLTR": ("pltr", "palantir"),
+    "ORCL": ("orcl", "oracle", "甲骨文"),
+    "COIN": ("coin", "coinbase"),
+    "ANT": ("ant", "anthropic", "claude"),
+    "SMCI": ("smci", "super micro", "supermicro", "超微"),
+    "LRCX": ("lrcx", "lam research", "泛林"),
+    "AMAT": ("amat", "applied materials", "应用材料"),
+    "KLAC": ("klac", "kla"),
+    "ARM": ("arm", "arm holdings"),
+    "MRVL": ("mrvl", "marvell", "美满"),
+    "QCOM": ("qcom", "qualcomm", "高通"),
+}
+
+_GENERIC_NAME_WORDS = {
+    "the", "inc", "corp", "corporation", "company", "holdings", "holding", "group",
+    "ltd", "limited", "plc", "nv", "adr", "class", "common", "stock", "ordinary",
+    "shares", "technologies", "technology", "semiconductor", "international", "global",
+    "american", "taiwan", "devices",
+}
+
+
+def _company_aliases(symbol: str, name: str = "") -> Tuple[str, ...]:
+    sym = symbol.strip().upper()
+    out: List[str] = list(COMPANY_ALIASES.get(sym, ()))
+    if sym.lower() not in out:
+        out.append(sym.lower())
+    cleaned = re.sub(r"\s+(Common Stock|Class [A-C].*|Ordinary Shares.*)$", "", name or "", flags=re.I).strip()
+    if cleaned:
+        low = cleaned.lower()
+        if low not in out and len(low) >= 3:
+            out.append(low)
+        for tok in re.findall(r"[a-z0-9]{4,}", low):
+            if tok not in _GENERIC_NAME_WORDS and tok not in out:
+                out.append(tok)
+                break
+    return tuple(out)
+
+
+def _text_mentions_alias(text: str, alias: str) -> bool:
+    low = (text or "").lower()
+    a = (alias or "").lower().strip()
+    if not a:
+        return False
+    if re.search(r"[\u4e00-\u9fff]", a):
+        return a in low
+    if len(a) <= 4 and " " not in a:
+        return bool(re.search(r"(?<![a-z0-9])" + re.escape(a) + r"(?![a-z0-9])", low))
+    return a in low
+
+
 FORWARD_HINT_RE = re.compile(
     r"\b(upcoming|schedule[ds]?|expect(?:s|ed)?|set to|plan(?:s|ning)? to|will |ahead of|preview|"
     r"conference|keynote|summit|investor day|analyst day|gtc|ces|computex|ignite|re:invent|reinvent|"
@@ -313,7 +440,8 @@ FORWARD_HINT_RE = re.compile(
     r"tariff|export (?:ban|control|curb|rule)|sanction|chips act|subsid|"
     r"antitrust|doj|ftc|trial|hearing|ruling|deadline|approval|"
     r"buyback|repurchase|acqui|merger|spin-?off|guidance|outlook|"
-    r"nov(?:ember)?|dec(?:ember)?|jan(?:uary)?|feb(?:ruary)?|q4|q1|2027|next week|next month)\b",
+    r"jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|"
+    r"q[1-4]|202[6-9]|next week|next month)\b",
     re.I,
 )
 
@@ -353,25 +481,26 @@ CREATE TABLE IF NOT EXISTS catalyst_runs (
     error TEXT
 );
 
-CREATE TABLE IF NOT EXISTS catalyst_queries (
-    id INTEGER PRIMARY KEY,
-    created_at REAL NOT NULL,
-    question TEXT NOT NULL,
-    scope TEXT NOT NULL,
-    days INTEGER NOT NULL,
-    symbols TEXT,
-    mode TEXT NOT NULL,
-    lang TEXT NOT NULL,
-    answer TEXT NOT NULL,
-    sources TEXT NOT NULL,
-    model TEXT,
-    elapsed_s REAL
+CREATE TABLE IF NOT EXISTS dismissed_catalysts (
+    event_id TEXT PRIMARY KEY,
+    event_sig TEXT NOT NULL,
+    title TEXT,
+    dismissed_at REAL NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_cat_q_created ON catalyst_queries(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_dismissed_sig ON dismissed_catalysts(event_sig);
 """
 
 _collect_lock = threading.Lock()
 _collecting: Dict[str, bool] = {"l2": False, "l3": False}
+_feed_cache_lock = threading.Lock()
+_feed_cache: Dict[Tuple[Any, ...], Tuple[float, Dict[str, Any]]] = {}
+
+
+def invalidate_feed_cache(path: Optional[Path] = None) -> None:
+    key_prefix = str(path or DB_PATH)
+    with _feed_cache_lock:
+        for k in [k for k in _feed_cache if k[0] == key_prefix]:
+            _feed_cache.pop(k, None)
 
 
 def _conn(path: Optional[Path] = None) -> sqlite3.Connection:
@@ -476,6 +605,346 @@ def _tsm_monthly_revenue_dates(start: date, end: date) -> List[date]:
     return out
 
 
+def _third_friday(year: int, month: int) -> date:
+    d = date(year, month, 15)
+    offset = (4 - d.weekday()) % 7
+    return d + timedelta(days=offset)
+
+
+def _generated_macro_schedule(start: date, end: date) -> List[Dict[str, Any]]:
+    """Compute recurring structural market dates (Monthly OpEx / Quadruple Witching, quarterly 13F
+    filing deadlines) dynamically so L1 never stops working after a static table expires."""
+    out: List[Dict[str, Any]] = []
+    y, m = start.year, start.month
+    while date(y, m, 1) <= end:
+        opex = _third_friday(y, m)
+        if start <= opex <= end:
+            if m in (3, 6, 9, 12):
+                out.append({
+                    "date": opex.isoformat(),
+                    "country": "United States",
+                    "gmt": "21:00",
+                    "event": "US Quadruple Witching (Quarterly OpEx)",
+                    "note_zh": "美股四巫日（股指期货/股指期权/个股期权季度集中交割，成交量与波动放大）",
+                    "note_en": "Quarterly index & equity options/futures expiration; elevated volume and rebalancing",
+                })
+            else:
+                out.append({
+                    "date": opex.isoformat(),
+                    "country": "United States",
+                    "gmt": "21:00",
+                    "event": "US Monthly Options Expiration (OpEx)",
+                    "note_zh": "美股月度期权交割日（Gamma 敞口与做市商对冲再平衡）",
+                    "note_en": "Monthly US equity & index options expiration (gamma reset & dealer rebalancing)",
+                })
+        if m == 12:
+            y, m = y + 1, 1
+        else:
+            m += 1
+
+    f13_specs = (
+        ("Q4", 2, 14),
+        ("Q1", 5, 15),
+        ("Q2", 8, 14),
+        ("Q3", 11, 14),
+    )
+    for yr in range(start.year - 1, end.year + 2):
+        for q_label, f_m, f_d in f13_specs:
+            d = date(yr, f_m, f_d)
+            while d.weekday() >= 5:
+                d += timedelta(days=1)
+            if start <= d <= end:
+                out.append({
+                    "date": d.isoformat(),
+                    "country": "United States",
+                    "gmt": "21:00",
+                    "event": f"SEC 13F Institutional Holdings Deadline ({q_label})",
+                    "note_zh": f"华尔街大型机构 {q_label} 13F 持仓披露截止日，关注顶级对冲基金科技与芯片调仓",
+                    "note_en": f"{q_label} 13F institutional holdings filing deadline; reveals major fund positioning changes",
+                })
+    return out
+
+
+_TRACKING_QS = {
+    "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content",
+    "oc", "ref", "src", "gclid", "fbclid", "mc_cid", "mc_eid",
+}
+
+
+def _clip_label(text: str, max_len: int = 64) -> str:
+    clean = re.sub(r"\s+", " ", (text or "")).strip()
+    if len(clean) <= max_len:
+        return clean
+    cut = clean[:max_len]
+    min_keep = int(max_len * 0.6)
+    for sep in (" ", ";", ",", "/", "|", "；", "，"):
+        idx = cut.rfind(sep)
+        if idx >= min_keep:
+            cut = cut[:idx]
+            break
+    return cut.rstrip(" ,;/|；，-") + "…"
+
+
+def _canonical_url(url: str) -> str:
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    try:
+        p = urllib.parse.urlsplit(raw)
+    except ValueError:
+        return raw.rstrip("/")
+    scheme = (p.scheme or "https").lower()
+    host = (p.hostname or "").lower()
+    if host.startswith("www."):
+        host = host[4:]
+    port = ""
+    if p.port and not ((scheme == "https" and p.port == 443) or (scheme == "http" and p.port == 80)):
+        port = f":{p.port}"
+    path = re.sub(r"/+$", "", p.path or "")
+    qs_pairs = urllib.parse.parse_qsl(p.query, keep_blank_values=False)
+    kept_qs = [(k, v) for k, v in qs_pairs if k.lower() not in _TRACKING_QS]
+    query = urllib.parse.urlencode(sorted(kept_qs))
+    netloc = f"{host}{port}" if host else p.netloc.lower()
+    return urllib.parse.urlunsplit((scheme, netloc, path, query, ""))
+
+
+def _url_domain(url: str) -> str:
+    try:
+        host = (urllib.parse.urlsplit(url or "").hostname or "").lower()
+        return host[4:] if host.startswith("www.") else host
+    except ValueError:
+        return ""
+
+
+_TOKEN_STOPWORDS = {
+    "the", "and", "for", "with", "from", "that", "this", "will", "into", "over", "after", "before",
+    "under", "about", "stock", "stocks", "shares", "news", "report", "reports", "event", "events",
+    "market", "markets", "says", "said", "expected", "expect", "ahead", "set", "start", "begin",
+    "2025", "2026", "2027", "2028", "jan", "january", "feb", "february", "mar", "march",
+    "apr", "april", "may", "jun", "june", "jul", "july", "aug", "august", "sep", "sept",
+    "september", "oct", "october", "nov", "november", "dec", "december",
+    "mon", "tue", "wed", "thu", "fri", "sat", "sun", "today", "tomorrow", "week", "month",
+    "main", "site", "sites", "venue", "satellite", "satellites", "edition", "annual",
+    "las", "vegas", "sydney", "atlanta", "paris", "chicago", "tokyo", "san", "francisco",
+}
+
+
+def _topic_tokens(title_en: str, title_zh: str = "") -> Set[str]:
+    en_low = (title_en or "").lower()
+    toks = {
+        t for t in re.findall(r"[a-z0-9]{3,}|\b(?:ai|ev|uk|eu|us|q[1-4])\b", en_low)
+        if t not in _TOKEN_STOPWORDS
+    }
+    zh_clean = re.sub(r"[^\u4e00-\u9fff]", "", title_zh or "")
+    for i in range(max(0, len(zh_clean) - 1)):
+        bi = zh_clean[i: i + 2]
+        if bi not in {"宣布", "公布", "发布", "大会", "举行", "开始", "预计", "可能", "将于", "重要"}:
+            toks.add(bi)
+    return toks
+
+
+def _event_signature(symbol: str, ev_date: str, title_en: str, title_zh: str = "") -> str:
+    toks = sorted(_topic_tokens(title_en, title_zh))[:6]
+    raw = f"{symbol.upper()}|{ev_date[:7]}|{' '.join(toks)}"
+    return hashlib.sha1(raw.encode()).hexdigest()[:16]
+
+
+_CONF_ANCHOR_RE = re.compile(
+    r"(neurips|ces\b|barclays.*tech|semicon\s*japan|microsoft\s*ignite|aws\s*re:?invent|"
+    r"\bsc2[6-9]\b|iedm|gtc\b|computex|48d|section\s*301|approved\s*ic\s*designer|"
+    r"foundry\s*due[- ]diligence|eu\s*dma|nasdaq-?100.*reconstitution|monthly.*(?:consolidated\s*)?revenue)",
+    re.I,
+)
+
+
+def _conference_anchor(text: str) -> Optional[str]:
+    m = _CONF_ANCHOR_RE.search(text or "")
+    if not m:
+        return None
+    s = re.sub(r"[^a-z0-9]+", "", m.group(1).lower())
+    if s in {"foundryduediligence", "approvedicdesigner"}:
+        return "bis_ic_designer"
+    if "barclays" in s:
+        return "barclays_tech"
+    if "monthly" in s and "revenue" in s:
+        return "tsm_monthly_rev"
+    return s
+
+
+def _distinct_conf_subject(title: str, conf_anchor: str) -> Set[str]:
+    """Tokens describing WHO/WHAT within a multi-track conference (excluding generic conf words)."""
+    toks = _topic_tokens(title)
+    conf_words = {"neurips", "ces", "conference", "keynote", "launch", "summit", "global", "tech",
+                  "technology", "barclays", "ignite", "reinvent", "iedm", "semicon", "japan", "sphere",
+                  "flagship", "multi", "session", "talk", "media", "telecommunications", "day", "show"}
+    return {t for t in toks if t not in conf_words and not t.startswith(conf_anchor[:4])}
+
+
+def _is_semantic_duplicate(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
+    da_s = str(a.get("date") or a.get("event_date") or "")[:10]
+    db_s = str(b.get("date") or b.get("event_date") or "")[:10]
+    try:
+        day_diff = abs((date.fromisoformat(da_s) - date.fromisoformat(db_s)).days)
+    except ValueError:
+        return False
+
+    title_a = f"{a.get('title_en') or ''} {a.get('title_zh') or ''}"
+    title_b = f"{b.get('title_en') or ''} {b.get('title_zh') or ''}"
+    anch_a = _conference_anchor(title_a)
+    anch_b = _conference_anchor(title_b)
+
+    max_gap = 5 if (anch_a and anch_a == anch_b == "tsm_monthly_rev") or (
+        a.get("kind") == "earnings" or b.get("kind") == "earnings"
+    ) else 3
+    if day_diff > max_gap:
+        return False
+
+    sym_a = (a.get("symbol") or "").upper()
+    sym_b = (b.get("symbol") or "").upper()
+    ta = _topic_tokens(a.get("title_en") or "", a.get("title_zh") or "")
+    tb = _topic_tokens(b.get("title_en") or "", b.get("title_zh") or "")
+    overlap = len(ta & tb)
+    min_len = min(len(ta), len(tb))
+    jaccard = (overlap / len(ta | tb)) if (ta and tb) else 0.0
+    is_static_conf = str(a.get("id") or "").startswith("conf:") or str(b.get("id") or "").startswith("conf:")
+
+    # Two L1 calendar events of the same non-conference kind (e.g. different econ releases sharing
+    # Nasdaq's economic-calendar URL) should only merge on genuine high title overlap, never URL.
+    url_a = _canonical_url(a.get("source_url") or "")
+    url_b = _canonical_url(b.get("source_url") or "")
+    both_l2_l3 = (a.get("layer") != "L1_calendar" and b.get("layer") != "L1_calendar")
+    if both_l2_l3 and url_a and url_a == url_b and sym_a == sym_b and overlap >= 2:
+        return True
+
+    if sym_a == sym_b:
+        if anch_a and anch_a == anch_b:
+            sub_a = _distinct_conf_subject(a.get("title_en") or "", anch_a)
+            sub_b = _distinct_conf_subject(b.get("title_en") or "", anch_b)
+            # Keep distinct company sub-events under the same conference (e.g. Panther Lake vs Lenovo Tech World)
+            if sub_a and sub_b and not (sub_a & sub_b) and not is_static_conf:
+                return False
+            return True
+        if min_len >= 2 and overlap / min_len >= 0.55:
+            return True
+        if overlap >= 4 or jaccard >= 0.45:
+            return True
+        return False
+
+    # Cross-symbol dedupe: collapse MACRO <-> Ticker duplicates, or static conference cards covered by L2/L3,
+    # or identical multi-site conference announcements without distinct speakers.
+    if "MACRO" in (sym_a, sym_b):
+        if anch_a and anch_a == anch_b:
+            sub_a = _distinct_conf_subject(a.get("title_en") or "", anch_a)
+            sub_b = _distinct_conf_subject(b.get("title_en") or "", anch_b)
+            if not sub_a or not sub_b or (sub_a & sub_b) or (min_len >= 2 and overlap / min_len >= 0.5):
+                return True
+        if min_len >= 3 and overlap / min_len >= 0.65:
+            return True
+        return False
+
+    if anch_a and anch_a == anch_b:
+        sub_a = _distinct_conf_subject(a.get("title_en") or "", anch_a)
+        sub_b = _distinct_conf_subject(b.get("title_en") or "", anch_b)
+        if is_static_conf and (not sub_a or not sub_b or (sub_a & sub_b) or (min_len >= 2 and overlap / min_len >= 0.4)):
+            return True
+        # Two different tickers sharing exact same generic conference (e.g. NVDA & GOOGL both titled "NeurIPS 2026")
+        if not sub_a and not sub_b:
+            return True
+        if sub_a == sub_b and overlap >= 2:
+            return True
+    return False
+
+
+def _event_priority(ev: Dict[str, Any]) -> Tuple[int, int, int, int, int, str]:
+    layer = ev.get("layer") or ""
+    ev_id = str(ev.get("id") or "")
+    if layer == "L1_calendar" and not ev_id.startswith("conf:"):
+        tier = 0
+    elif layer == "L3_web":
+        tier = 1
+    elif layer == "L2_extracted":
+        tier = 2
+    else:
+        tier = 3
+    return (
+        tier,
+        0 if ev.get("date_precision") == "exact" else 1,
+        0 if ev.get("impact_level") == "high" else 1,
+        0 if (ev.get("symbol") or "MACRO") != "MACRO" else 1,
+        -len(ev.get("detail_en") or ""),
+        str(ev.get("date") or ev.get("event_date") or ""),
+    )
+
+
+def _dedupe_events(
+    ev_list: List[Dict[str, Any]],
+    pool_set: Optional[Set[str]] = None,
+    held_set: Optional[Set[str]] = None,
+) -> List[Dict[str, Any]]:
+    pool_set = pool_set or set()
+    held_set = held_set or set()
+    ordered = sorted((dict(e) for e in ev_list), key=_event_priority)
+    winners: List[Dict[str, Any]] = []
+
+    def _src_obj(ev: Dict[str, Any]) -> Optional[Dict[str, str]]:
+        u = (ev.get("source_url") or "").strip()
+        t = (ev.get("source_title") or "").strip()
+        if not (u or t):
+            return None
+        return {
+            "title": t or u,
+            "url": u,
+            "layer": ev.get("layer") or "",
+            "date": str(ev.get("date") or ev.get("event_date") or ""),
+        }
+
+    for ev in ordered:
+        matched: Optional[Dict[str, Any]] = None
+        for w in winners:
+            if _is_semantic_duplicate(w, ev):
+                matched = w
+                break
+        if matched is None:
+            s0 = _src_obj(ev)
+            ev["sources"] = [s0] if s0 else []
+            ev["source_count"] = len(ev["sources"])
+            winners.append(ev)
+            continue
+
+        # Merge metadata & sources into winner
+        aff = list(matched.get("affected_symbols") or [])
+        for s in ([ev.get("symbol")] if ev.get("symbol") and ev.get("symbol") != "MACRO" else []) + list(ev.get("affected_symbols") or []):
+            if s and (not pool_set or s in pool_set) and s not in aff:
+                aff.append(s)
+        matched["affected_symbols"] = aff
+        if held_set:
+            matched["related_holdings"] = [s for s in aff if s in held_set]
+        if ev.get("direct_symbols"):
+            ds = list(matched.get("direct_symbols") or [])
+            for s in ev["direct_symbols"]:
+                if s not in ds:
+                    ds.append(s)
+            matched["direct_symbols"] = ds
+        if ev.get("impact_level") == "high":
+            matched["impact_level"] = "high"
+
+        s_new = _src_obj(ev)
+        if s_new:
+            seen_urls = {_canonical_url(s.get("url") or "") or s.get("title") for s in matched["sources"]}
+            sig = _canonical_url(s_new["url"]) or s_new["title"]
+            if sig and sig not in seen_urls:
+                matched["sources"].append(s_new)
+                matched["source_count"] = len(matched["sources"])
+                if not matched.get("source_url") and s_new["url"]:
+                    matched["source_url"] = s_new["url"]
+                    matched["source_title"] = s_new["title"]
+
+    for w in winners:
+        d_s = str(w.get("date") or w.get("event_date") or "")[:10]
+        w["event_sig"] = _event_signature(w.get("symbol") or "MACRO", d_s, w.get("title_en") or "", w.get("title_zh") or "")
+    return winners
+
+
 # ---------------------------------------------------------------- Layer 2 Feeds: Google News RSS + SEC EDGAR + Mongo
 
 def fetch_google_news_rss(query: str, max_items: int = 8, path: Optional[Path] = None, cache_key: Optional[str] = None) -> List[Dict[str, Any]]:
@@ -557,8 +1026,8 @@ def fetch_sec_recent_filings(symbol: str, cik_map: Dict[str, str], since_days: i
             fdate = dates[i] if i < len(dates) else ""
             raw_items = str(items_list[i] if i < len(items_list) else "")
             item_codes = [c.strip() for c in raw_items.split(",") if c.strip()]
-            # Skip pure earnings release 2.02-only 8-Ks when no forward corporate item is attached
-            if item_codes and set(item_codes) <= {"2.02", "9.01"}:
+            # Skip generic / routine filings without material forward corporate items
+            if not item_codes or set(item_codes) <= SEC_ROUTINE_ONLY_ITEMS:
                 continue
             acc_clean = (accs[i] if i < len(accs) else "").replace("-", "")
             doc_name = docs[i] if i < len(docs) else ""
@@ -628,9 +1097,16 @@ def _upsert_collected(rows: List[Dict[str, Any]], layer: str, today: date, path:
     conn = _conn(path)
     saved = 0
     now = time.time()
+    stale_days = L3_STALE_DAYS if layer == "L3_web" else L2_STALE_DAYS
     try:
         # Prune stale events already past today - 1 day
         conn.execute("DELETE FROM collected_catalysts WHERE event_date < ?", ((today - timedelta(days=1)).isoformat(),))
+        if rows:
+            # Prune stale unrefreshed rows for this layer when a fresh batch lands
+            conn.execute(
+                "DELETE FROM collected_catalysts WHERE layer = ? AND collected_at < ?",
+                (layer, now - stale_days * 86400),
+            )
         for r in rows:
             conn.execute(
                 "INSERT OR REPLACE INTO collected_catalysts("
@@ -650,7 +1126,105 @@ def _upsert_collected(rows: List[Dict[str, Any]], layer: str, today: date, path:
         conn.commit()
     finally:
         conn.close()
+    invalidate_feed_cache(path)
     return saved
+
+
+def dismiss_catalyst(event_id: str, event_sig: str = "", title: str = "", path: Optional[Path] = None) -> Dict[str, Any]:
+    eid = (event_id or "").strip()
+    if not eid:
+        raise ValueError("event_id is required")
+    sig = (event_sig or "").strip() or eid
+    conn = _conn(path)
+    try:
+        conn.execute(
+            "INSERT OR REPLACE INTO dismissed_catalysts(event_id, event_sig, title, dismissed_at) VALUES (?, ?, ?, ?)",
+            (eid, sig, (title or "")[:120], time.time()),
+        )
+        conn.commit()
+        total = conn.execute("SELECT COUNT(*) FROM dismissed_catalysts").fetchone()[0]
+    finally:
+        conn.close()
+    invalidate_feed_cache(path)
+    return {"dismissed": eid, "dismissed_count": total}
+
+
+def undismiss_catalyst(event_id: str = "", clear_all: bool = False, path: Optional[Path] = None) -> Dict[str, Any]:
+    conn = _conn(path)
+    try:
+        if clear_all:
+            conn.execute("DELETE FROM dismissed_catalysts")
+        elif (event_id or "").strip():
+            conn.execute("DELETE FROM dismissed_catalysts WHERE event_id = ? OR event_sig = ?", (event_id.strip(), event_id.strip()))
+        else:
+            raise ValueError("event_id or clear_all=True is required")
+        conn.commit()
+        total = conn.execute("SELECT COUNT(*) FROM dismissed_catalysts").fetchone()[0]
+    finally:
+        conn.close()
+    invalidate_feed_cache(path)
+    return {"dismissed_count": total}
+
+
+def _load_dismissed(path: Optional[Path] = None) -> Tuple[Set[str], Set[str]]:
+    conn = _conn(path)
+    try:
+        rows = conn.execute("SELECT event_id, event_sig FROM dismissed_catalysts").fetchall()
+    finally:
+        conn.close()
+    ids = {r["event_id"] for r in rows if r["event_id"]}
+    sigs = {r["event_sig"] for r in rows if r["event_sig"]}
+    return ids, sigs
+
+
+def _is_routine_sec_row(row: Dict[str, Any]) -> bool:
+    src = row.get("source_title") or ""
+    ten = row.get("title_en") or ""
+    if "SEC EDGAR" not in src and " 8-K:" not in ten and " 6-K:" not in ten:
+        return False
+    # Drop filings whose only description is 8.01 / 5.07 / 5.03 / 7.01 / generic 6-K or empty 8-K
+    return bool(re.search(
+        r":\s*(?:Other Material Events|Shareholder Vote Results|Foreign Issuer Report \(6-K\)|Current Report \(8-K\)|"
+        r"Bylaws or Charter Amendment|Regulation FD Disclosure)\s*$",
+        ten,
+        re.I,
+    ))
+
+
+def cleanup_collected_db(path: Optional[Path] = None, today: Optional[date] = None) -> Dict[str, int]:
+    """One-time / periodic maintenance on `collected_catalysts`: purge expired events, routine
+    SEC noise, clickbait / low-quality domain rows, and collapse semantic duplicates in-place."""
+    cur = today or _us_today()
+    cutoff = (cur - timedelta(days=1)).isoformat()
+    conn = _conn(path)
+    try:
+        raw_rows = [dict(r) for r in conn.execute("SELECT * FROM collected_catalysts ORDER BY collected_at DESC, id ASC").fetchall()]
+        before = len(raw_rows)
+        kept_candidates: List[Dict[str, Any]] = []
+        for r in raw_rows:
+            if (r.get("event_date") or "") < cutoff:
+                continue
+            if _is_routine_sec_row(r):
+                continue
+            if CLICKBAIT_TITLE_RE.search(r.get("title_en") or "") or _url_domain(r.get("source_url") or "") in LOW_QUALITY_DOMAINS:
+                continue
+            # Also drop obvious L2 cross-ticker mismatches stored prior to alias grounding
+            if r.get("layer") == "L2_extracted" and "rivian" in (r.get("title_en") or "").lower() and r.get("symbol") == "TSLA":
+                continue
+            r["affected_symbols"] = json.loads(r["affected_symbols"]) if r.get("affected_symbols") else []
+            kept_candidates.append(r)
+
+        deduped = _dedupe_events(kept_candidates)
+        keep_ids = {r["id"] for r in deduped if "id" in r}
+        delete_ids = [r["id"] for r in raw_rows if r["id"] not in keep_ids]
+        if delete_ids:
+            conn.executemany("DELETE FROM collected_catalysts WHERE id = ?", [(i,) for i in delete_ids])
+            conn.commit()
+        after = len(keep_ids)
+    finally:
+        conn.close()
+    invalidate_feed_cache(path)
+    return {"before": before, "after": after, "removed": before - after}
 
 
 # Checks on extracted events (2026-11-02). The local model sees a headline only (Layer 2, and Layer 3
@@ -683,7 +1257,13 @@ def _unbacked_tokens(text: str, headline: str) -> List[str]:
             if not re.search(r"(?<![a-z0-9])" + re.escape(t.lower()) + r"(?![a-z0-9])", h)]
 
 
-def _headline_vet(obj: Dict[str, Any], item: Dict[str, Any], start_d: date, end_d: date) -> Optional[Tuple[str, str, str]]:
+def _headline_vet(
+    obj: Dict[str, Any],
+    item: Dict[str, Any],
+    start_d: date,
+    end_d: date,
+    symbol_aliases: Optional[Tuple[str, ...]] = None,
+) -> Optional[Tuple[str, str, str]]:
     """(event_date, date_precision, date_label) for an extracted event its source backs, else None."""
     headline = item.get("title") or ""
     try:
@@ -691,11 +1271,17 @@ def _headline_vet(obj: Dict[str, Any], item: Dict[str, Any], start_d: date, end_
     except ValueError:
         ev = None
     precision = "approx" if obj.get("date_precision") == "approx" else "exact"
-    label = str(obj.get("date_label") or "")[:40]
+    label = _clip_label(str(obj.get("date_label") or ""), 64)
     if item.get("source") == "SEC EDGAR":          # a filing acts from now unless it names a date ahead
         if ev and start_d <= ev <= end_d:          # (its title is rebuilt from the item labels)
             return ev.isoformat(), precision, label
         return start_d.isoformat(), "approx", "近期催化 / Active catalyst"
+    if _url_domain(item.get("url") or "") in LOW_QUALITY_DOMAINS:
+        return None
+    if CLICKBAIT_TITLE_RE.search(headline) or CLICKBAIT_TITLE_RE.search(str(obj.get("title_en") or "")):
+        return None
+    if symbol_aliases and not any(_text_mentions_alias(headline, a) for a in symbol_aliases):
+        return None
     if any(_unbacked_tokens(str(obj.get(f) or ""), headline) for f in ("title_en", "title_zh")):
         return None
     if ev is None or not (start_d <= ev <= end_d):  # past events are dropped, not moved to today
@@ -732,8 +1318,9 @@ def _web_event_kept(obj: Dict[str, Any], ev: date) -> bool:
 
 
 def _l3_key(sym: str, url: str, ev_date: str) -> str:
-    """Keyed by source and date, not wording: a later sweep's reading of the same event replaces it."""
-    return f"L3:{sym}:src:{hashlib.sha1(f'{url}|{ev_date}'.encode()).hexdigest()[:16]}"
+    """Keyed by canonical source URL and date, not wording: a later sweep replaces it."""
+    norm_u = _canonical_url(url) or url
+    return f"L3:{sym}:src:{hashlib.sha1(f'{norm_u}|{ev_date}'.encode()).hexdigest()[:16]}"
 
 
 def collect_l2_extracted(days: int = 45, path: Optional[Path] = None, today: Optional[date] = None) -> int:
@@ -746,7 +1333,7 @@ def collect_l2_extracted(days: int = 45, path: Optional[Path] = None, today: Opt
 
     try:
         st = pf.get_state(path=path, cached_quotes=True)
-        held_syms = [h["symbol"] for h in advisor.followed(st)]
+        held_syms = [h["symbol"] for h in pf.followed(st)]
         watch_syms = [w["symbol"] for w in st.get("watchlist") or [] if w["symbol"] not in held_syms]
         all_syms = held_syms + watch_syms
         if not all_syms:
@@ -762,25 +1349,36 @@ def collect_l2_extracted(days: int = 45, path: Optional[Path] = None, today: Opt
         stock_syms = [s for s in all_syms if s not in PURE_ETFS]
         cik_map = _sec_cik_map(path)
 
-        # 1. Gather Google News forward RSS + SEC filings in parallel
+        # 1. Gather Google News forward RSS + SEC filings concurrently in a single pool
+        semi_syms = SECTOR_GROUPS["ai_chips"][2] | SECTOR_GROUPS["foundry_equip"][2] | SECTOR_GROUPS["memory_storage"][2]
+        crypto_syms = SECTOR_GROUPS["crypto_risk"][2]
+
         def _pull_rss(sym: str) -> Tuple[str, List[Dict[str, Any]]]:
             co = names.get(sym, "")
             term = f'"{sym}" OR "{co}"' if co and len(co) >= 3 else f'"{sym}"'
-            q = f'({term}) (upcoming OR conference OR keynote OR launch OR foundry OR 18A OR HBM4 OR HAMR OR "investor day" OR tariff OR "export control" OR "CHIPS Act" OR antitrust OR ruling) -"why" -"stock fell" when:14d'
-            return sym, fetch_google_news_rss(q, max_items=8, path=path, cache_key=f"gnrss:fwd2:{sym}")
+            extra = ""
+            if sym in semi_syms:
+                extra = " OR foundry OR HBM4 OR HBM3E OR CoWoS OR wafer OR node"
+            elif sym in crypto_syms:
+                extra = " OR ETF OR SEC OR custody OR stablecoin OR FSD OR Robotaxi"
+            else:
+                extra = " OR AI OR cloud OR antitrust OR DOJ OR EU"
+            q = f'({term}) (upcoming OR conference OR keynote OR launch OR "investor day" OR tariff OR "export control" OR "CHIPS Act" OR antitrust OR ruling{extra}) -"why" -"stock fell" when:14d'
+            return sym, fetch_google_news_rss(q, max_items=8, path=path, cache_key=f"gnrss:fwd3:{sym}")
 
         def _pull_sec(sym: str) -> Tuple[str, List[Dict[str, Any]]]:
             return sym, fetch_sec_recent_filings(sym, cik_map, since_days=14, path=path)
 
-        with ThreadPoolExecutor(max_workers=6) as pool:
-            rss_map = dict(pool.map(_pull_rss, stock_syms))
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            sec_map = dict(pool.map(_pull_sec, stock_syms))
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            rss_futs = {pool.submit(_pull_rss, s): s for s in stock_syms}
+            sec_futs = {pool.submit(_pull_sec, s): s for s in stock_syms}
+            rss_map = {s: f.result()[1] for f, s in rss_futs.items()}
+            sec_map = {s: f.result()[1] for f, s in sec_futs.items()}
 
         # 2. Gather recent MongoDB news_articles with forward hints
         mongo_map: Dict[str, List[Dict[str, Any]]] = {}
         try:
-            mongo_map = advisor.news(stock_syms, days=7, per_symbol=6)
+            mongo_map = news_store.recent_news(stock_syms, days=7, per_symbol=6)
         except Exception:  # noqa: BLE001
             mongo_map = {}
 
@@ -804,8 +1402,11 @@ def collect_l2_extracted(days: int = 45, path: Optional[Path] = None, today: Opt
                 t_key = f"{sym}:{title[:60].lower()}"
                 if not title or t_key in seen_titles:
                     continue
-                if item.get("source") != "SEC EDGAR" and not FORWARD_HINT_RE.search(title):
-                    continue
+                if item.get("source") != "SEC EDGAR":
+                    if not FORWARD_HINT_RE.search(title):
+                        continue
+                    if CLICKBAIT_TITLE_RE.search(title) or _url_domain(item.get("url") or "") in LOW_QUALITY_DOMAINS:
+                        continue
                 if LAW_FIRM_AD_RE.search(title):
                     continue
                 pub =(item.get("date") or item.get("time_utc") or "")[:10]
@@ -901,14 +1502,15 @@ Rules:
                 if not (1 <= sid <= len(batch)) or (b_start, sid) in used_sources:
                     continue
                 src_item = batch[sid - 1]
-                vetted = _headline_vet(obj, src_item, start_d, end_d)
+                sym = str(obj.get("symbol") or src_item["symbol"]).upper().strip()
+                if sym not in valid_universe:
+                    sym = src_item["symbol"]
+                aliases = None if (src_item["source"] == "SEC EDGAR" or sym == "MACRO") else _company_aliases(sym, names.get(sym, ""))
+                vetted = _headline_vet(obj, src_item, start_d, end_d, symbol_aliases=aliases)
                 if vetted is None:
                     continue
                 used_sources.add((b_start, sid))
                 ev_date_str, precision, date_label = vetted
-                sym = str(obj.get("symbol") or src_item["symbol"]).upper().strip()
-                if sym not in valid_universe:
-                    sym = src_item["symbol"]
                 kind = str(obj.get("kind") or "corporate").lower()
                 if kind not in ("product", "policy", "legal", "corporate", "analyst", "macro"):
                     kind = "corporate"
@@ -920,17 +1522,20 @@ Rules:
                 t_en = t_en or t_zh
                 d_zh = str(obj.get("detail_zh") or src_item["title"])
                 d_en = str(obj.get("detail_en") or src_item["title"])
+                impact_lvl = "high" if obj.get("impact_level") == "high" else "medium"
                 if src_item["source"] == "SEC EDGAR":
                     # Told what each item is, the model still wrote "may involve a merger" for a debt
                     # issue: a filing is described by its item labels alone.
                     en, zh = sec_text(src_item["form"], src_item["items"])
                     t_en, t_zh = f"{src_item['symbol']} {src_item['form']}: {en}", f"{src_item['symbol']} {src_item['form']}：{zh}"
                     d_en, d_zh = f"Filed items: {en}. Read the filing for its terms.", f"公告事项：{zh}。具体条款见公告原文。"
+                    impact_lvl = "high" if (set(src_item.get("items") or []) & SEC_CRITICAL_ITEMS) else "medium"
                 aff = [s.upper() for s in (obj.get("affected_symbols") or []) if isinstance(s, str) and s.upper() in valid_universe]
                 if sym != "MACRO" and sym not in aff:
                     aff = [sym] + aff
-                # Keyed by the article, not the model's wording: a later run's reading replaces this one.
-                src_sig = hashlib.sha1((src_item["url"] or src_item["title"]).encode()).hexdigest()[:16]
+                # Keyed by the canonical article URL, not the model's wording: a later run replaces this one.
+                norm_src_url = _canonical_url(src_item["url"]) or src_item["url"]
+                src_sig = hashlib.sha1((norm_src_url or src_item["title"]).encode()).hexdigest()[:16]
                 extracted_rows.append({
                     "dedupe_key": f"L2:{src_item['symbol']}:src:{src_sig}",
                     "kind": kind,
@@ -939,15 +1544,17 @@ Rules:
                     "event_date": ev_date_str,
                     "date_precision": precision,
                     "date_label": date_label,
-                    "impact_level": "high" if obj.get("impact_level") == "high" else "medium",
+                    "impact_level": impact_lvl,
                     "title_zh": t_zh[:80],
                     "title_en": t_en[:100],
                     "detail_zh": d_zh[:220],
                     "detail_en": d_en[:240],
                     "source_title": f"{src_item['source']}: {src_item['title'][:80]}",
                     "source_url": src_item["url"],
+                    "layer": "L2_extracted",
                 })
 
+        extracted_rows = _dedupe_events(extracted_rows)
         saved = _upsert_collected(extracted_rows, "L2_extracted", start_d, path=path)
         _record_run("L2_extracted", "done", started, saved, path=path)
         return saved
@@ -966,21 +1573,25 @@ def _collect_l3_thematic_web_fallback(
     """When Claude CLI hits weekly quota or is absent, run 8 cross-market thematic web discovery
     queries (conferences, semiconductor nodes/HBM, tariffs/export controls, antitrust trials,
     product roadmaps) and extract structured L3_web catalysts with local LLM."""
+    m1 = start_d.strftime("%B")
+    m2 = end_d.strftime("%B")
+    yr = end_d.year
+    month_terms = f"{m1} OR {m2}" if m1 != m2 else m1
     thematic_queries = [
-        '("Microsoft Ignite" OR "AWS re:Invent" OR "SC26" OR "CES 2027" OR "NeurIPS") (AI OR chip OR keynote OR November OR December)',
-        '("TSMC" OR "SK Hynix" OR "Micron" OR "ASML") ("HBM4" OR "2nm" OR "CoWoS" OR "Arizona" OR "investor day" OR conference) when:14d',
-        '("export control" OR "tariff" OR "CHIPS Act" OR "BIS") ("TSMC" OR "NVIDIA" OR "Intel" OR "SK Hynix" OR "AMD" OR "ASML") when:14d',
-        '("antitrust" OR "DOJ" OR "remedies" OR "trial" OR "ruling" OR "EU") ("Google" OR "Apple" OR "Meta" OR "Microsoft" OR "Amazon" OR "NVIDIA") when:14d',
-        '("Seagate" OR "HAMR" OR "data center storage" OR "HBM3E") (shipment OR qualification OR launch OR capacity OR conference) when:14d',
-        '("Intel" OR "INTC") ("18A" OR "Panther Lake" OR "Clearwater Forest" OR "Intel Foundry" OR "Altera" OR "CHIPS Act" OR "Ohio" OR "Arizona") when:14d',
-        '("Blackwell" OR "Rubin" OR "MI350" OR "TPU" OR "HBM4") (launch OR shipment OR keynote OR event) when:14d',
-        '("Tesla" OR "Robotaxi" OR "FSD" OR "Palantir" OR "Coinbase" OR "Oracle") (event OR regulatory OR deadline OR conference OR launch) when:14d',
-        '("US election" OR "Federal Reserve" OR "FOMC" OR "tariff") ("semiconductors" OR "Big Tech" OR "Nasdaq") when:7d',
+        f'("GTC" OR "Computex" OR "CES {yr}" OR "Microsoft Ignite" OR "AWS re:Invent" OR "NeurIPS" OR "Barclays" OR "Investor Day") (AI OR chip OR keynote OR {month_terms})',
+        '("TSMC" OR "SK Hynix" OR "Micron" OR "ASML" OR "SanDisk") ("HBM4" OR "2nm" OR "CoWoS" OR "Arizona" OR "investor day" OR conference OR NAND) when:14d',
+        '("export control" OR "tariff" OR "CHIPS Act" OR "BIS" OR "Section 301") ("TSMC" OR "NVIDIA" OR "Intel" OR "SK Hynix" OR "AMD" OR "ASML") when:14d',
+        '("antitrust" OR "DOJ" OR "remedies" OR "trial" OR "ruling" OR "EU" OR "DMA") ("Google" OR "Apple" OR "Meta" OR "Microsoft" OR "Amazon" OR "NVIDIA") when:14d',
+        '("Seagate" OR "Western Digital" OR "HAMR" OR "data center storage" OR "HBM3E") (shipment OR qualification OR launch OR capacity OR conference) when:14d',
+        '("Intel" OR "INTC") ("18A" OR "14A" OR "Panther Lake" OR "Clearwater Forest" OR "Intel Foundry" OR "Altera" OR "CHIPS Act" OR "Ohio" OR "Arizona") when:14d',
+        '("Blackwell" OR "Rubin" OR "MI350" OR "MI400" OR "TPU" OR "HBM4") (launch OR shipment OR keynote OR event) when:14d',
+        '("Tesla" OR "Robotaxi" OR "FSD" OR "Anthropic" OR "Palantir" OR "Coinbase" OR "Oracle") (event OR regulatory OR deadline OR conference OR launch OR lock-up) when:14d',
+        '("Federal Reserve" OR "FOMC" OR "Treasury" OR "tariff") ("semiconductors" OR "Big Tech" OR "Nasdaq") when:7d',
     ]
 
     def _pull_theme(idx_q: Tuple[int, str]) -> List[Dict[str, Any]]:
         idx, q = idx_q
-        return fetch_google_news_rss(q, max_items=7, path=path, cache_key=f"gnrss:l3theme:{idx}")
+        return fetch_google_news_rss(q, max_items=7, path=path, cache_key=f"gnrss:l3theme2:{idx}")
 
     with ThreadPoolExecutor(max_workers=6) as pool:
         nested = list(pool.map(_pull_theme, enumerate(thematic_queries)))
@@ -1002,9 +1613,17 @@ def _collect_l3_thematic_web_fallback(
             if sc.flags:
                 print(f"[catalysts] L3 injection flags={sc.flags} url={u[:80]}")
             t = sc.text
-            if not t or not u or u in seen_u or LAW_FIRM_AD_RE.search(t):
+            norm_u = _canonical_url(u) or u
+            if (
+                not t
+                or not u
+                or norm_u in seen_u
+                or LAW_FIRM_AD_RE.search(t)
+                or CLICKBAIT_TITLE_RE.search(t)
+                or _url_domain(u) in LOW_QUALITY_DOMAINS
+            ):
                 continue
-            seen_u.add(u)
+            seen_u.add(norm_u)
             items.append({"published": (it.get("date") or "")[:10], "title": t, "source": it.get("source") or "Web", "url": u})
 
     if not items:
@@ -1015,6 +1634,7 @@ def _collect_l3_thematic_web_fallback(
     model_name = str(getattr(llm, "model_name", "") or getattr(llm, "model", "") or "")
     valid_universe = set(all_syms) | {"MACRO"}
     rows: List[Dict[str, Any]] = []
+    used_sources: Set[Tuple[int, int]] = set()
 
     for b_start in range(0, min(len(items), 48), 16):
         batch = items[b_start: b_start + 16]
@@ -1064,7 +1684,7 @@ Output ONLY a JSON array:
                 sid = int(obj.get("source_id") or 0)
             except (TypeError, ValueError):
                 sid = 0
-            if not (1 <= sid <= len(batch)):
+            if not (1 <= sid <= len(batch)) or (b_start, sid) in used_sources:
                 continue
             src = batch[sid - 1]
             sym = str(obj.get("symbol") or "").upper().strip()
@@ -1073,6 +1693,7 @@ Output ONLY a JSON array:
             vetted = _headline_vet(obj, src, start_d, end_d + timedelta(days=15))
             if vetted is None:
                 continue
+            used_sources.add((b_start, sid))
             ev_date_str, precision, date_label = vetted
             kind = str(obj.get("kind") or "corporate").lower()
             if kind not in ("product", "policy", "legal", "corporate", "analyst", "macro"):
@@ -1099,8 +1720,10 @@ Output ONLY a JSON array:
                 "detail_en": str(obj.get("detail_en") or src["title"])[:260],
                 "source_title": f"{src['source']}: {src['title'][:75]}",
                 "source_url": src["url"],
+                "layer": "L3_web",
             })
 
+    rows = _dedupe_events(rows)
     return _upsert_collected(rows, "L3_web", start_d, path=path)
 
 
@@ -1115,7 +1738,7 @@ def collect_l3_web(days: int = 45, path: Optional[Path] = None, today: Optional[
 
     try:
         st = pf.get_state(path=path, cached_quotes=True)
-        held_syms = [h["symbol"] for h in advisor.followed(st)]
+        held_syms = [h["symbol"] for h in pf.followed(st)]
         watch_syms = [w["symbol"] for w in st.get("watchlist") or [] if w["symbol"] not in held_syms]
         all_syms = held_syms + watch_syms
         if not all_syms:
@@ -1132,7 +1755,7 @@ Watchlist: {', '.join(watch_syms)}
 
 Note: Standard quarterly earnings dates, regular dividends, FOMC meetings, and BLS CPI/NFP dates are ALREADY collected in Layer 1.
 Use WebSearch (6 to 10 focused searches) to find NON-EARNINGS upcoming catalysts in [{start_d.isoformat()}, {end_d.isoformat()}] affecting these stocks:
-1. Industry conferences, developer summits & keynotes (e.g. Microsoft Ignite, SC26 supercomputing, AWS re:Invent, CES 2027, NeurIPS, Investor/Analyst Days, product launch events)
+1. Industry conferences, developer summits & keynotes (e.g. GTC, Computex, Microsoft Ignite, AWS re:Invent, CES, NeurIPS, Barclays Tech Summit, Investor/Analyst Days, product launch events)
 2. Regulatory, antitrust, court & trade/tariff milestones (e.g. DOJ/EU antitrust hearings or remedies on GOOGL/AAPL/META/NVDA, US BIS semiconductor export control rules, CHIPS Act awards, China/US tariff deadlines)
 3. Major supply-chain / product roadmap milestones (e.g. Blackwell/Rubin shipments, HBM3E/HBM4 qualification or pricing, foundry node milestones).
 
@@ -1154,6 +1777,21 @@ Reply with ONLY JSON lines between =====EVENTS===== and =====END===== (8 to 18 v
         m = re.search(r"=====EVENTS=====(.*?)=====END=====", raw, flags=re.S)
         body = m.group(1) if m else raw
         valid_universe = set(all_syms) | {"MACRO"}
+
+        parent = str(Path(__file__).resolve().parents[1])
+        if parent not in sys.path:
+            sys.path.insert(0, parent)
+        try:
+            from injection_guard import screen
+        except Exception:  # noqa: BLE001
+            screen = lambda s: type("S", (), {"text": s, "flags": []})()
+
+        def _guard(val: Any) -> str:
+            sc = screen(str(val or "").strip())
+            if getattr(sc, "flags", None):
+                print(f"[catalysts] L3 Claude injection flags={sc.flags}")
+            return sc.text
+
         rows: List[Dict[str, Any]] = []
         for line in body.splitlines():
             line = line.strip().rstrip(",")
@@ -1174,15 +1812,21 @@ Reply with ONLY JSON lines between =====EVENTS===== and =====END===== (8 to 18 v
             if not (start_d <= ev_d <= end_d + timedelta(days=15)) or not _web_event_kept(obj, ev_d):
                 continue
             url = str(obj.get("source_url") or "").strip()
-            if not url.startswith("http") or LAW_FIRM_AD_RE.search(f"{obj.get('title_en') or ''} {obj.get('source_title') or ''}"):
+            if not url.startswith("http") or _url_domain(url) in LOW_QUALITY_DOMAINS:
+                continue
+            t_zh = _guard(obj.get("title_zh"))
+            t_en = _guard(obj.get("title_en"))
+            src_title = _guard(obj.get("source_title") or "Web source")
+            combo = f"{t_en} {src_title}"
+            if LAW_FIRM_AD_RE.search(combo) or CLICKBAIT_TITLE_RE.search(t_en):
                 continue
             kind = str(obj.get("kind") or "corporate").lower()
             if kind not in ("product", "policy", "legal", "corporate", "analyst", "macro"):
                 kind = "corporate"
-            t_zh = str(obj.get("title_zh") or "").strip()
-            t_en = str(obj.get("title_en") or "").strip()
             if not (t_zh or t_en):
                 continue
+            d_zh = _guard(obj.get("detail_zh")) or t_zh or t_en
+            d_en = _guard(obj.get("detail_en")) or t_en or t_zh
             aff = [s.upper() for s in (obj.get("affected_symbols") or []) if isinstance(s, str) and s.upper() in valid_universe]
             if sym != "MACRO" and sym not in aff:
                 aff = [sym] + aff
@@ -1193,16 +1837,18 @@ Reply with ONLY JSON lines between =====EVENTS===== and =====END===== (8 to 18 v
                 "affected_symbols": aff,
                 "event_date": ev_date_str,
                 "date_precision": "approx" if obj.get("date_precision") == "approx" else "exact",
-                "date_label": str(obj.get("date_label") or "")[:40],
+                "date_label": _clip_label(str(obj.get("date_label") or ""), 64),
                 "impact_level": "high" if obj.get("impact_level") == "high" else "medium",
                 "title_zh": (t_zh or t_en)[:80],
                 "title_en": (t_en or t_zh)[:100],
-                "detail_zh": str(obj.get("detail_zh") or t_zh or t_en)[:240],
-                "detail_en": str(obj.get("detail_en") or t_en or t_zh)[:260],
-                "source_title": str(obj.get("source_title") or "Web source")[:90],
+                "detail_zh": d_zh[:240],
+                "detail_en": d_en[:260],
+                "source_title": src_title[:90],
                 "source_url": url,
+                "layer": "L3_web",
             })
 
+        rows = _dedupe_events(rows)
         saved = _upsert_collected(rows, "L3_web", start_d, path=path)
         _record_run("L3_web", "done", started, saved, path=path)
         return saved
@@ -1279,8 +1925,7 @@ def run_due(path: Optional[Path] = None) -> None:
     l3_last = l3.get("last_finished_at") or l3.get("last_started_at") or 0
     dub_now = datetime.fromtimestamp(now, DUBLIN)
     if (
-        l3["claude_available"]
-        and not l3["running"]
+        not l3["running"]
         and dub_now.weekday() < 5
         and dub_now.time() >= L3_AT_DUBLIN
         and now - l3_last >= L3_INTERVAL
@@ -1323,6 +1968,7 @@ def upcoming_feed(
     end = start + timedelta(days=days)
 
     if force:
+        invalidate_feed_cache(path)
         conn = pf._conn(path)
         try:
             conn.execute("DELETE FROM calendar_cache WHERE fetched_at < ?", (time.time() - 60,))
@@ -1333,7 +1979,7 @@ def upcoming_feed(
             conn.close()
 
     st = pf.get_state(path=path, cached_quotes=True)
-    held_rows = advisor.followed(st)
+    held_rows = pf.followed(st)
     watch_rows = st.get("watchlist") or []
 
     held_map: Dict[str, Dict[str, Any]] = {h["symbol"]: h for h in held_rows}
@@ -1389,567 +2035,627 @@ def upcoming_feed(
     if include_bellwethers and not explicit_filter:
         bellwether_only = set(events.BELLWETHERS) - pool_set
 
-    prices: Dict[str, Optional[float]] = {m["symbol"]: m["price"] for m in symbols_meta}
-    names: Dict[str, str] = {m["symbol"]: m["name"] for m in symbols_meta}
-    for b_sym, (b_name, _) in events.BELLWETHERS.items():
-        names.setdefault(b_sym, b_name)
-
-    gaps: List[str] = []
-    all_events: List[Dict[str, Any]] = []
-
-    weekdays: List[date] = []
-    cur = start
-    while cur <= end:
-        if cur.weekday() < 5:
-            weekdays.append(cur)
-        cur += timedelta(days=1)
-
-    near_weekdays = weekdays[:15]
-    all_stock_syms = [s for s in (list(held_map) + list(watch_map) + sorted(bellwether_only)) if s not in PURE_ETFS]
-
-    def _safe_earnings_on(d: date):
+    def _db_rev() -> Tuple[Any, ...]:
+        conn = _conn(path)
         try:
-            return d, events.earnings_on(d, path)
-        except Exception as e:  # noqa: BLE001
-            gaps.append(f"nasdaq earnings {d}: {e}")
-            return d, []
+            c_row = conn.execute("SELECT COUNT(*), COALESCE(MAX(collected_at), 0) FROM collected_catalysts").fetchone()
+            d_row = conn.execute("SELECT COUNT(*), COALESCE(MAX(dismissed_at), 0) FROM dismissed_catalysts").fetchone()
+            return (c_row[0], c_row[1], d_row[0], d_row[1])
+        finally:
+            conn.close()
 
-    def _safe_fh(sym: str):
-        try:
-            return sym, events.finnhub_earnings(sym, start, end, path)
-        except Exception as e:  # noqa: BLE001
-            gaps.append(f"finnhub {sym}: {e}")
-            return sym, []
+    pool_sig = (tuple(sorted(held_set)), tuple(sorted(watch_set)))
+    cache_key = (
+        str(path or DB_PATH),
+        start.isoformat(),
+        days,
+        bool(include_bellwethers and not explicit_filter),
+        pool_sig,
+        _db_rev(),
+    )
+    cached_base: Optional[Dict[str, Any]] = None
+    if not force:
+        with _feed_cache_lock:
+            entry = _feed_cache.get(cache_key)
+            if entry and (time.time() - entry[0]) < FEED_CACHE_TTL:
+                cached_base = entry[1]
 
-    def _safe_div(sym: str):
-        try:
-            return sym, events.dividends_for(sym, path=path)
-        except Exception:  # noqa: BLE001
-            return sym, []
+    if cached_base is not None:
+        all_events = cached_base["all_events"]
+        per_stock = cached_base["per_stock"]
+        gaps = cached_base["gaps"]
+        dismissed_count = cached_base["dismissed_count"]
+        calendar_coverage_days = cached_base["calendar_coverage_days"]
+    else:
+        prices: Dict[str, Optional[float]] = {m["symbol"]: m["price"] for m in symbols_meta}
+        names: Dict[str, str] = {m["symbol"]: m["name"] for m in symbols_meta}
+        for b_sym, (b_name, _) in events.BELLWETHERS.items():
+            names.setdefault(b_sym, b_name)
 
-    def _safe_splits(d: date):
-        try:
-            return events.splits_on(d, path)
-        except Exception:  # noqa: BLE001
-            return []
+        gaps = []
+        all_events = []
 
-    def _safe_econ(d: date):
-        try:
-            return d, events.econ_on(d, path)
-        except Exception as e:  # noqa: BLE001
-            gaps.append(f"econ {d}: {e}")
-            return d, []
+        weekdays: List[date] = []
+        cur = start
+        while cur <= end:
+            if cur.weekday() < 5:
+                weekdays.append(cur)
+            cur += timedelta(days=1)
 
-    with ThreadPoolExecutor(max_workers=10) as pool:
-        nasdaq_earnings = list(pool.map(_safe_earnings_on, near_weekdays))
-        fh_by_sym = dict(pool.map(_safe_fh, all_stock_syms))
-        divs_by_sym = dict(pool.map(_safe_div, list(held_map) + list(watch_map)))
-        splits_nested = list(pool.map(_safe_splits, near_weekdays[:10]))
-        econ_by_day = list(pool.map(_safe_econ, near_weekdays))
+        near_weekdays = weekdays[:25]
+        calendar_coverage_days = len(near_weekdays)
+        all_stock_syms = [s for s in (list(held_map) + list(watch_map) + sorted(bellwether_only)) if s not in PURE_ETFS]
 
-    splits_rows = [r for sub_l in splits_nested for r in sub_l]
-
-    # ---------------- LAYER 1A: Earnings (Nasdaq + Finnhub + Implied Move)
-    wanted_earn = pool_set | bellwether_only
-    merged_earn: List[Dict[str, Any]] = []
-    for d, rows in nasdaq_earnings:
-        for r in rows:
-            sym = r.get("symbol")
-            if sym in wanted_earn:
-                merged_earn.append({
-                    "symbol": sym,
-                    "name": r.get("name") or names.get(sym) or sym,
-                    "date": d.isoformat(),
-                    "when": r.get("when") or "time not given",
-                    "eps_forecast": r.get("eps_forecast"),
-                    "revenue_forecast": None,
-                    "forecast_currency": "USD",
-                    "revenue_currency": "USD",
-                    "fiscal_quarter": r.get("fiscal_quarter"),
-                    "listed_as": sym,
-                })
-
-    for sym, rows in fh_by_sym.items():
-        for r in rows:
-            d_str = str(r.get("date") or "")[:10]
-            if not d_str:
-                continue
+        def _safe_earnings_on(d: date):
             try:
-                ed = date.fromisoformat(d_str)
-            except ValueError:
-                continue
-            if not (start <= ed <= end):
-                continue
-            existing = next(
-                (m for m in merged_earn if m["symbol"] == sym and abs((date.fromisoformat(m["date"]) - ed).days) <= 6),
-                None,
-            )
-            if existing:
-                if r.get("revenue_forecast") and not existing.get("revenue_forecast"):
-                    existing["revenue_forecast"] = r["revenue_forecast"]
-                    existing["revenue_currency"] = r.get("forecast_currency") or "USD"
-                if existing.get("when") == "time not given" and r.get("when") and r.get("when") != "time not given":
-                    existing["when"] = r["when"]
-                if not existing.get("fiscal_quarter") and r.get("fiscal_quarter"):
-                    existing["fiscal_quarter"] = r["fiscal_quarter"]
-            else:
-                merged_earn.append({
-                    "symbol": sym,
-                    "name": names.get(sym) or sym,
-                    "date": d_str,
-                    "when": r.get("when") or "time not given",
-                    "eps_forecast": r.get("eps_forecast"),
-                    "revenue_forecast": r.get("revenue_forecast"),
-                    "forecast_currency": r.get("forecast_currency") or "USD",
-                    "revenue_currency": r.get("forecast_currency") or "USD",
-                    "fiscal_quarter": r.get("fiscal_quarter"),
-                    "listed_as": r.get("listed_as") or sym,
-                })
+                return d, events.earnings_on(d, path)
+            except Exception as e:  # noqa: BLE001
+                gaps.append(f"nasdaq earnings {d}: {e}")
+                return d, []
 
-    merged_earn.sort(key=lambda x: x["date"])
-    imp_targets = [
-        m for m in merged_earn
-        if (date.fromisoformat(m["date"]) - start).days <= 45 and prices.get(m["symbol"])
-    ][:10]
-    if imp_targets:
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            imp_results = list(pool.map(
-                lambda m: _cached_implied_move(m["symbol"], date.fromisoformat(m["date"]), prices.get(m["symbol"]), path),
-                imp_targets,
-            ))
-        for m, imp in zip(imp_targets, imp_results):
-            m["implied"] = imp
+        def _safe_fh(sym: str):
+            try:
+                return sym, events.finnhub_earnings(sym, start, end, path)
+            except Exception as e:  # noqa: BLE001
+                gaps.append(f"finnhub {sym}: {e}")
+                return sym, []
 
-    l1_earn_keys: Set[Tuple[str, str]] = set()
-    for m in merged_earn:
-        sym = m["symbol"]
-        ed = date.fromisoformat(m["date"])
-        l1_earn_keys.add((sym, m["date"][:7]))
-        days_away = (ed - start).days
-        bucket = "held" if sym in held_set else ("watchlist" if sym in watch_set else "bellwether")
-        rel_all, chains_zh, chains_en = _related_symbols(sym, pool_set)
-        rel_held = [s for s in rel_all if s in held_set]
-        cur_code = m.get("forecast_currency") or "USD"
-        rev_cur = m.get("revenue_currency") or cur_code
-        eps_s = _fmt_eps(m.get("eps_forecast"), cur_code)
-        rev_s = _fmt_rev(m.get("revenue_forecast"), rev_cur)
-        imp_pct = ((m.get("implied") or {}).get("implied_move_pct"))
-        bw_group = events.BELLWETHERS.get(sym, (None, None))[1]
+        def _safe_div(sym: str):
+            try:
+                return sym, events.dividends_for(sym, path=path)
+            except Exception:  # noqa: BLE001
+                return sym, []
 
-        parts_zh = [_when_zh(m.get("when"))]
-        parts_en = [_when_en(m.get("when"))]
-        if m.get("fiscal_quarter"):
-            parts_zh.append(str(m["fiscal_quarter"]))
-            parts_en.append(str(m["fiscal_quarter"]))
-        if eps_s:
-            parts_zh.append(f"预期 EPS {eps_s}" + (f" ({m['listed_as']})" if cur_code != "USD" else ""))
-            parts_en.append(f"Est. EPS {eps_s}" + (f" ({m['listed_as']})" if cur_code != "USD" else ""))
-        if rev_s:
-            parts_zh.append(f"预期营收 {rev_s}")
-            parts_en.append(f"Est. Rev {rev_s}")
-        if imp_pct:
-            parts_zh.append(f"期权隐含 ±{imp_pct}%")
-            parts_en.append(f"Implied ±{imp_pct}%")
-        if rel_held:
-            parts_zh.append(f"传导持仓: {', '.join(rel_held)}")
-            parts_en.append(f"Spillover to held: {', '.join(rel_held)}")
+        def _safe_splits(d: date):
+            try:
+                return events.splits_on(d, path)
+            except Exception:  # noqa: BLE001
+                return []
 
-        affected = ([sym] if sym in pool_set else []) + ([s for s in rel_all if s != sym] if (bw_group or sym in held_set or sym in {"NVDA", "AVGO", "MU", "AAPL", "AMD", "MSFT", "ASML", "GOOGL", "AMZN", "META", "TSM", "SKHY"}) else [])
-        all_events.append({
-            "id": f"earn:{sym}:{m['date']}",
-            "layer": "L1_calendar",
-            "kind": "earnings",
-            "bucket": bucket,
-            "symbol": sym,
-            "name": m["name"],
-            "date": m["date"],
-            "date_precision": "exact",
-            "date_label": "",
-            "days_away": days_away,
-            "when": m.get("when"),
-            "fiscal_quarter": m.get("fiscal_quarter"),
-            "eps_forecast": m.get("eps_forecast"),
-            "revenue_forecast": m.get("revenue_forecast"),
-            "forecast_currency": cur_code,
-            "implied_move_pct": imp_pct,
-            "bellwether": bw_group,
-            "weight_pct": round(held_map[sym]["weight"], 1) if sym in held_map and held_map[sym].get("weight") is not None else None,
-            "affected_symbols": affected,
-            "related_holdings": rel_held,
-            "impact_level": "high" if (bucket == "held" or bw_group or (imp_pct and imp_pct >= 6)) else "medium",
-            "title_zh": f"{sym} 财报发布",
-            "title_en": f"{sym} Earnings Release",
-            "detail_zh": " · ".join(parts_zh),
-            "detail_en": " · ".join(parts_en),
-            "source_title": "Nasdaq / Finnhub Calendar",
-            "source_url": f"https://www.nasdaq.com/market-activity/stocks/{sym.lower()}/earnings",
-        })
+        def _safe_econ(d: date):
+            try:
+                return d, events.econ_on(d, path)
+            except Exception as e:  # noqa: BLE001
+                gaps.append(f"econ {d}: {e}")
+                return d, []
 
-    # ---------------- LAYER 1B: TSMC Monthly Revenue Schedule (10th of month)
-    if "TSM" in pool_set:
-        for td in _tsm_monthly_revenue_dates(start, end):
-            rel_all, _, _ = _related_symbols("TSM", pool_set)
+        with ThreadPoolExecutor(max_workers=10) as pool:
+            nasdaq_earnings = list(pool.map(_safe_earnings_on, near_weekdays))
+            fh_by_sym = dict(pool.map(_safe_fh, all_stock_syms))
+            divs_by_sym = dict(pool.map(_safe_div, list(held_map) + list(watch_map)))
+            splits_nested = list(pool.map(_safe_splits, near_weekdays[:15]))
+            econ_by_day = list(pool.map(_safe_econ, near_weekdays))
+
+        splits_rows = [r for sub_l in splits_nested for r in sub_l]
+
+        # ---------------- LAYER 1A: Earnings (Nasdaq + Finnhub + Implied Move)
+        wanted_earn = pool_set | bellwether_only
+        merged_earn: List[Dict[str, Any]] = []
+        for d, rows in nasdaq_earnings:
+            for r in rows:
+                sym = r.get("symbol")
+                if sym in wanted_earn:
+                    merged_earn.append({
+                        "symbol": sym,
+                        "name": r.get("name") or names.get(sym) or sym,
+                        "date": d.isoformat(),
+                        "when": r.get("when") or "time not given",
+                        "eps_forecast": r.get("eps_forecast"),
+                        "revenue_forecast": None,
+                        "forecast_currency": "USD",
+                        "revenue_currency": "USD",
+                        "fiscal_quarter": r.get("fiscal_quarter"),
+                        "listed_as": sym,
+                    })
+
+        for sym, rows in fh_by_sym.items():
+            for r in rows:
+                d_str = str(r.get("date") or "")[:10]
+                if not d_str:
+                    continue
+                try:
+                    ed = date.fromisoformat(d_str)
+                except ValueError:
+                    continue
+                if not (start <= ed <= end):
+                    continue
+                existing = next(
+                    (m for m in merged_earn if m["symbol"] == sym and abs((date.fromisoformat(m["date"]) - ed).days) <= 6),
+                    None,
+                )
+                if existing:
+                    if r.get("revenue_forecast") and not existing.get("revenue_forecast"):
+                        existing["revenue_forecast"] = r["revenue_forecast"]
+                        existing["revenue_currency"] = r.get("forecast_currency") or "USD"
+                    if existing.get("when") == "time not given" and r.get("when") and r.get("when") != "time not given":
+                        existing["when"] = r["when"]
+                    if not existing.get("fiscal_quarter") and r.get("fiscal_quarter"):
+                        existing["fiscal_quarter"] = r["fiscal_quarter"]
+                else:
+                    merged_earn.append({
+                        "symbol": sym,
+                        "name": names.get(sym) or sym,
+                        "date": d_str,
+                        "when": r.get("when") or "time not given",
+                        "eps_forecast": r.get("eps_forecast"),
+                        "revenue_forecast": r.get("revenue_forecast"),
+                        "forecast_currency": r.get("forecast_currency") or "USD",
+                        "revenue_currency": r.get("forecast_currency") or "USD",
+                        "fiscal_quarter": r.get("fiscal_quarter"),
+                        "listed_as": r.get("listed_as") or sym,
+                    })
+
+        merged_earn.sort(key=lambda x: x["date"])
+        imp_targets = [
+            m for m in merged_earn
+            if (date.fromisoformat(m["date"]) - start).days <= 45 and prices.get(m["symbol"])
+        ][:10]
+        if imp_targets:
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                imp_results = list(pool.map(
+                    lambda m: _cached_implied_move(m["symbol"], date.fromisoformat(m["date"]), prices.get(m["symbol"]), path),
+                    imp_targets,
+                ))
+            for m, imp in zip(imp_targets, imp_results):
+                m["implied"] = imp
+
+        l1_earn_dates: Dict[str, List[date]] = {}
+        for m in merged_earn:
+            sym = m["symbol"]
+            ed = date.fromisoformat(m["date"])
+            l1_earn_dates.setdefault(sym, []).append(ed)
+            days_away = (ed - start).days
+            bucket = "held" if sym in held_set else ("watchlist" if sym in watch_set else "bellwether")
+            rel_all, chains_zh, chains_en = _related_symbols(sym, pool_set)
             rel_held = [s for s in rel_all if s in held_set]
-            prev_m = (td.replace(day=1) - timedelta(days=1)).strftime("%Y-%m")
+            cur_code = m.get("forecast_currency") or "USD"
+            rev_cur = m.get("revenue_currency") or cur_code
+            eps_s = _fmt_eps(m.get("eps_forecast"), cur_code)
+            rev_s = _fmt_rev(m.get("revenue_forecast"), rev_cur)
+            imp_pct = ((m.get("implied") or {}).get("implied_move_pct"))
+            bw_group = events.BELLWETHERS.get(sym, (None, None))[1]
+
+            parts_zh = [_when_zh(m.get("when"))]
+            parts_en = [_when_en(m.get("when"))]
+            if m.get("fiscal_quarter"):
+                parts_zh.append(str(m["fiscal_quarter"]))
+                parts_en.append(str(m["fiscal_quarter"]))
+            if eps_s:
+                parts_zh.append(f"预期 EPS {eps_s}" + (f" ({m['listed_as']})" if cur_code != "USD" else ""))
+                parts_en.append(f"Est. EPS {eps_s}" + (f" ({m['listed_as']})" if cur_code != "USD" else ""))
+            if rev_s:
+                parts_zh.append(f"预期营收 {rev_s}")
+                parts_en.append(f"Est. Rev {rev_s}")
+            if imp_pct:
+                parts_zh.append(f"期权隐含 ±{imp_pct}%")
+                parts_en.append(f"Implied ±{imp_pct}%")
+            if rel_held:
+                parts_zh.append(f"传导持仓: {', '.join(rel_held)}")
+                parts_en.append(f"Spillover to held: {', '.join(rel_held)}")
+
+            affected = ([sym] if sym in pool_set else []) + ([s for s in rel_all if s != sym] if (bw_group or sym in held_set or sym in {"NVDA", "AVGO", "MU", "AAPL", "AMD", "MSFT", "ASML", "GOOGL", "AMZN", "META", "TSM", "SKHY"}) else [])
             all_events.append({
-                "id": f"corp:TSM:rev:{td.isoformat()}",
+                "id": f"earn:{sym}:{m['date']}",
                 "layer": "L1_calendar",
-                "kind": "corporate",
-                "bucket": "held" if "TSM" in held_set else "watchlist",
-                "symbol": "TSM",
-                "name": names.get("TSM", "TSMC"),
-                "date": td.isoformat(),
+                "kind": "earnings",
+                "bucket": bucket,
+                "symbol": sym,
+                "name": m["name"],
+                "date": m["date"],
                 "date_precision": "exact",
                 "date_label": "",
-                "days_away": (td - start).days,
-                "weight_pct": round(held_map["TSM"]["weight"], 1) if "TSM" in held_map and held_map["TSM"].get("weight") is not None else None,
-                "affected_symbols": ["TSM"] + [s for s in rel_all if s in {"NVDA", "AMD", "AVGO", "AAPL", "SKHY", "MU", "INTC"}],
+                "days_away": days_away,
+                "when": m.get("when"),
+                "fiscal_quarter": m.get("fiscal_quarter"),
+                "eps_forecast": m.get("eps_forecast"),
+                "revenue_forecast": m.get("revenue_forecast"),
+                "forecast_currency": cur_code,
+                "implied_move_pct": imp_pct,
+                "bellwether": bw_group,
+                "weight_pct": round(held_map[sym]["weight"], 1) if sym in held_map and held_map[sym].get("weight") is not None else None,
+                "affected_symbols": affected,
+                "related_holdings": rel_held,
+                "impact_level": "high" if (bucket == "held" or bw_group or (imp_pct and imp_pct >= 6)) else "medium",
+                "title_zh": f"{sym} 财报发布",
+                "title_en": f"{sym} Earnings Release",
+                "detail_zh": " · ".join(parts_zh),
+                "detail_en": " · ".join(parts_en),
+                "source_title": "Nasdaq / Finnhub Calendar",
+                "source_url": f"https://www.nasdaq.com/market-activity/stocks/{sym.lower()}/earnings",
+            })
+
+        # ---------------- LAYER 1B: TSMC Monthly Revenue Schedule (10th of month)
+        if "TSM" in pool_set:
+            for td in _tsm_monthly_revenue_dates(start, end):
+                rel_all, _, _ = _related_symbols("TSM", pool_set)
+                rel_held = [s for s in rel_all if s in held_set]
+                prev_m = (td.replace(day=1) - timedelta(days=1)).strftime("%Y-%m")
+                all_events.append({
+                    "id": f"corp:TSM:rev:{td.isoformat()}",
+                    "layer": "L1_calendar",
+                    "kind": "corporate",
+                    "bucket": "held" if "TSM" in held_set else "watchlist",
+                    "symbol": "TSM",
+                    "name": names.get("TSM", "TSMC"),
+                    "date": td.isoformat(),
+                    "date_precision": "exact",
+                    "date_label": "",
+                    "days_away": (td - start).days,
+                    "weight_pct": round(held_map["TSM"]["weight"], 1) if "TSM" in held_map and held_map["TSM"].get("weight") is not None else None,
+                    "affected_symbols": ["TSM"] + [s for s in rel_all if s in {"NVDA", "AMD", "AVGO", "AAPL", "SKHY", "MU", "INTC"}],
+                    "related_holdings": rel_held,
+                    "impact_level": "high",
+                    "title_zh": f"TSM 公布 {prev_m} 月度合并营收",
+                    "title_en": f"TSM Monthly Consolidated Revenue ({prev_m})",
+                    "detail_zh": "每月10日披露：全球 AI 芯片出货与先进制程稼动率最高频先行验证指标",
+                    "detail_en": "10th-of-month release: highest-frequency barometer for AI wafer demand & CoWoS utilization",
+                    "source_title": "TSMC Investor Relations",
+                    "source_url": "https://investor.tsmc.com/english/monthly-revenue-report",
+                })
+
+        # ---------------- LAYER 1B2: Official Semiconductor, Cloud & Investor Conferences
+        for conf in OFFICIAL_INDUSTRY_CONFERENCES:
+            cd = date.fromisoformat(conf["date"])
+            if not (start <= cd <= end):
+                continue
+            prim = conf["primary"]
+            direct_syms = [s for s in conf["direct_symbols"] if s in pool_set]
+            aff_syms = [s for s in conf["affected_symbols"] if s in pool_set]
+            for s in direct_syms:
+                if s not in aff_syms:
+                    aff_syms.insert(0, s)
+            if not aff_syms and not bellwether_only:
+                continue
+            rel_held = [s for s in aff_syms if s in held_set]
+            bucket = "held" if any(s in held_set for s in direct_syms) else ("watchlist" if direct_syms else "bellwether")
+            all_events.append({
+                "id": conf["id"],
+                "layer": "L1_calendar",
+                "kind": conf["kind"],
+                "bucket": bucket,
+                "symbol": prim if prim in pool_set else (direct_syms[0] if direct_syms else prim),
+                "name": names.get(prim, prim),
+                "date": conf["date"],
+                "date_precision": "exact",
+                "date_label": conf.get("date_label") or "",
+                "days_away": (cd - start).days,
+                "direct_symbols": direct_syms,
+                "affected_symbols": aff_syms,
                 "related_holdings": rel_held,
                 "impact_level": "high",
-                "title_zh": f"TSM 公布 {prev_m} 月度合并营收",
-                "title_en": f"TSM Monthly Consolidated Revenue ({prev_m})",
-                "detail_zh": "每月10日披露：全球 AI 芯片出货与先进制程稼动率最高频先行验证指标",
-                "detail_en": "10th-of-month release: highest-frequency barometer for AI wafer demand & CoWoS utilization",
-                "source_title": "TSMC Investor Relations",
-                "source_url": "https://investor.tsmc.com/english/monthly-revenue-report",
+                "title_zh": conf["title_zh"],
+                "title_en": conf["title_en"],
+                "detail_zh": conf["detail_zh"],
+                "detail_en": conf["detail_en"],
+                "source_title": conf["source_title"],
+                "source_url": conf["source_url"],
             })
 
-    # ---------------- LAYER 1B2: Official Semiconductor, Cloud & Investor Conferences
-    for conf in OFFICIAL_INDUSTRY_CONFERENCES:
-        cd = date.fromisoformat(conf["date"])
-        if not (start <= cd <= end):
-            continue
-        prim = conf["primary"]
-        direct_syms = [s for s in conf["direct_symbols"] if s in pool_set]
-        aff_syms = [s for s in conf["affected_symbols"] if s in pool_set]
-        for s in direct_syms:
-            if s not in aff_syms:
-                aff_syms.insert(0, s)
-        if not aff_syms and not bellwether_only:
-            continue
-        rel_held = [s for s in aff_syms if s in held_set]
-        bucket = "held" if any(s in held_set for s in direct_syms) else ("watchlist" if direct_syms else "bellwether")
-        all_events.append({
-            "id": conf["id"],
-            "layer": "L1_calendar",
-            "kind": conf["kind"],
-            "bucket": bucket,
-            "symbol": prim if prim in pool_set else (direct_syms[0] if direct_syms else prim),
-            "name": names.get(prim, prim),
-            "date": conf["date"],
-            "date_precision": "exact",
-            "date_label": conf.get("date_label") or "",
-            "days_away": (cd - start).days,
-            "direct_symbols": direct_syms,
-            "affected_symbols": aff_syms,
-            "related_holdings": rel_held,
-            "impact_level": "high",
-            "title_zh": conf["title_zh"],
-            "title_en": conf["title_en"],
-            "detail_zh": conf["detail_zh"],
-            "detail_en": conf["detail_en"],
-            "source_title": conf["source_title"],
-            "source_url": conf["source_url"],
-        })
+        # ---------------- LAYER 1C: Dividends & Splits
+        for sym, rows in divs_by_sym.items():
+            if sym not in pool_set:
+                continue
+            bucket = "held" if sym in held_set else "watchlist"
+            qty_held = (held_map.get(sym) or {}).get("quantity") or 0.0
+            for r in rows:
+                ex_d = date.fromisoformat(r["ex_date"]) if r.get("ex_date") else None
+                pay_d = date.fromisoformat(r["pay_date"]) if r.get("pay_date") else None
+                amt = r.get("amount") or 0.0
+                cur_code = r.get("currency") or "USD"
+                payout = round(qty_held * amt, 2) if bucket == "held" and qty_held > 0 and cur_code == "USD" else None
+                if ex_d and start <= ex_d <= end:
+                    pay_zh = f" · 派息日 {r['pay_date']}" if r.get("pay_date") else ""
+                    pay_en = f" · Pay date {r['pay_date']}" if r.get("pay_date") else ""
+                    est_zh = f" · 持仓预计分红 ${payout:,.2f}" if payout else ""
+                    est_en = f" · Est. payout ${payout:,.2f}" if payout else ""
+                    all_events.append({
+                        "id": f"div:ex:{sym}:{r['ex_date']}",
+                        "layer": "L1_calendar",
+                        "kind": "dividend",
+                        "bucket": bucket,
+                        "symbol": sym,
+                        "name": names.get(sym) or sym,
+                        "date": r["ex_date"],
+                        "date_precision": "exact",
+                        "date_label": "",
+                        "days_away": (ex_d - start).days,
+                        "amount": amt,
+                        "currency": cur_code,
+                        "pay_date": r.get("pay_date"),
+                        "estimated_payout_usd": payout,
+                        "weight_pct": round(held_map[sym]["weight"], 1) if sym in held_map and held_map[sym].get("weight") is not None else None,
+                        "affected_symbols": [sym],
+                        "related_holdings": [sym] if bucket == "held" else [],
+                        "impact_level": "medium",
+                        "title_zh": f"{sym} 除权除息日 (Ex-Div)",
+                        "title_en": f"{sym} Ex-Dividend Date",
+                        "detail_zh": f"每股现金派息 ${amt:.4g}{pay_zh}{est_zh}",
+                        "detail_en": f"Cash dividend ${amt:.4g}/sh{pay_en}{est_en}",
+                        "source_title": "Nasdaq Dividend Calendar",
+                        "source_url": f"https://www.nasdaq.com/market-activity/stocks/{sym.lower()}/dividend-history",
+                    })
+                elif pay_d and start <= pay_d <= end and (not ex_d or ex_d < start):
+                    est_zh = f" · 预计到账 ${payout:,.2f}" if payout else ""
+                    est_en = f" · Est. payout ${payout:,.2f}" if payout else ""
+                    all_events.append({
+                        "id": f"div:pay:{sym}:{r['pay_date']}",
+                        "layer": "L1_calendar",
+                        "kind": "dividend",
+                        "bucket": bucket,
+                        "symbol": sym,
+                        "name": names.get(sym) or sym,
+                        "date": r["pay_date"],
+                        "date_precision": "exact",
+                        "date_label": "",
+                        "days_away": (pay_d - start).days,
+                        "amount": amt,
+                        "currency": cur_code,
+                        "pay_date": r["pay_date"],
+                        "estimated_payout_usd": payout,
+                        "weight_pct": round(held_map[sym]["weight"], 1) if sym in held_map and held_map[sym].get("weight") is not None else None,
+                        "affected_symbols": [sym],
+                        "related_holdings": [sym] if bucket == "held" else [],
+                        "impact_level": "medium",
+                        "title_zh": f"{sym} 股息发放日",
+                        "title_en": f"{sym} Dividend Payment",
+                        "detail_zh": f"每股 ${amt:.4g} (除息日 {r.get('ex_date') or '—'}){est_zh}",
+                        "detail_en": f"${amt:.4g}/sh (ex-div {r.get('ex_date') or '—'}){est_en}",
+                        "source_title": "Nasdaq Dividend Calendar",
+                        "source_url": f"https://www.nasdaq.com/market-activity/stocks/{sym.lower()}/dividend-history",
+                    })
 
-    # ---------------- LAYER 1C: Dividends & Splits
-    for sym, rows in divs_by_sym.items():
-        if sym not in pool_set:
-            continue
-        bucket = "held" if sym in held_set else "watchlist"
-        qty_held = (held_map.get(sym) or {}).get("quantity") or 0.0
-        for r in rows:
-            ex_d = date.fromisoformat(r["ex_date"]) if r.get("ex_date") else None
-            pay_d = date.fromisoformat(r["pay_date"]) if r.get("pay_date") else None
-            amt = r.get("amount") or 0.0
-            cur_code = r.get("currency") or "USD"
-            payout = round(qty_held * amt, 2) if bucket == "held" and qty_held > 0 and cur_code == "USD" else None
-            if ex_d and start <= ex_d <= end:
-                pay_zh = f" · 派息日 {r['pay_date']}" if r.get("pay_date") else ""
-                pay_en = f" · Pay date {r['pay_date']}" if r.get("pay_date") else ""
-                est_zh = f" · 持仓预计分红 ${payout:,.2f}" if payout else ""
-                est_en = f" · Est. payout ${payout:,.2f}" if payout else ""
-                all_events.append({
-                    "id": f"div:ex:{sym}:{r['ex_date']}",
-                    "layer": "L1_calendar",
-                    "kind": "dividend",
-                    "bucket": bucket,
-                    "symbol": sym,
-                    "name": names.get(sym) or sym,
-                    "date": r["ex_date"],
-                    "date_precision": "exact",
-                    "date_label": "",
-                    "days_away": (ex_d - start).days,
-                    "amount": amt,
-                    "currency": cur_code,
-                    "pay_date": r.get("pay_date"),
-                    "estimated_payout_usd": payout,
-                    "weight_pct": round(held_map[sym]["weight"], 1) if sym in held_map and held_map[sym].get("weight") is not None else None,
-                    "affected_symbols": [sym],
-                    "related_holdings": [sym] if bucket == "held" else [],
-                    "impact_level": "medium",
-                    "title_zh": f"{sym} 除权除息日 (Ex-Div)",
-                    "title_en": f"{sym} Ex-Dividend Date",
-                    "detail_zh": f"每股现金派息 ${amt:.4g}{pay_zh}{est_zh}",
-                    "detail_en": f"Cash dividend ${amt:.4g}/sh{pay_en}{est_en}",
-                    "source_title": "Nasdaq Dividend Calendar",
-                    "source_url": f"https://www.nasdaq.com/market-activity/stocks/{sym.lower()}/dividend-history",
-                })
-            elif pay_d and start <= pay_d <= end and (not ex_d or ex_d < start):
-                est_zh = f" · 预计到账 ${payout:,.2f}" if payout else ""
-                est_en = f" · Est. payout ${payout:,.2f}" if payout else ""
-                all_events.append({
-                    "id": f"div:pay:{sym}:{r['pay_date']}",
-                    "layer": "L1_calendar",
-                    "kind": "dividend",
-                    "bucket": bucket,
-                    "symbol": sym,
-                    "name": names.get(sym) or sym,
-                    "date": r["pay_date"],
-                    "date_precision": "exact",
-                    "date_label": "",
-                    "days_away": (pay_d - start).days,
-                    "amount": amt,
-                    "currency": cur_code,
-                    "pay_date": r["pay_date"],
-                    "estimated_payout_usd": payout,
-                    "weight_pct": round(held_map[sym]["weight"], 1) if sym in held_map and held_map[sym].get("weight") is not None else None,
-                    "affected_symbols": [sym],
-                    "related_holdings": [sym] if bucket == "held" else [],
-                    "impact_level": "medium",
-                    "title_zh": f"{sym} 股息发放日",
-                    "title_en": f"{sym} Dividend Payment",
-                    "detail_zh": f"每股 ${amt:.4g} (除息日 {r.get('ex_date') or '—'}){est_zh}",
-                    "detail_en": f"${amt:.4g}/sh (ex-div {r.get('ex_date') or '—'}){est_en}",
-                    "source_title": "Nasdaq Dividend Calendar",
-                    "source_url": f"https://www.nasdaq.com/market-activity/stocks/{sym.lower()}/dividend-history",
-                })
-
-    seen_splits: Set[Tuple[str, str]] = set()
-    for sp in splits_rows:
-        sym = sp["symbol"]
-        ex_date_str = sp.get("execution_date") or ""
-        if sym not in pool_set or not ex_date_str or (sym, ex_date_str) in seen_splits:
-            continue
-        try:
-            sd = date.fromisoformat(ex_date_str)
-        except ValueError:
-            continue
-        if not (start <= sd <= end):
-            continue
-        seen_splits.add((sym, ex_date_str))
-        bucket = "held" if sym in held_set else "watchlist"
-        all_events.append({
-            "id": f"split:{sym}:{ex_date_str}",
-            "layer": "L1_calendar",
-            "kind": "split",
-            "bucket": bucket,
-            "symbol": sym,
-            "name": sp.get("name") or names.get(sym) or sym,
-            "date": ex_date_str,
-            "date_precision": "exact",
-            "date_label": "",
-            "days_away": (sd - start).days,
-            "ratio": sp.get("ratio"),
-            "affected_symbols": [sym],
-            "related_holdings": [sym] if bucket == "held" else [],
-            "impact_level": "high" if bucket == "held" else "medium",
-            "title_zh": f"{sym} 股票拆分 ({sp.get('ratio') or ''})",
-            "title_en": f"{sym} Stock Split ({sp.get('ratio') or ''})",
-            "detail_zh": f"比例 {sp.get('ratio') or '—'} · 生效日 {ex_date_str}",
-            "detail_en": f"Ratio {sp.get('ratio') or '—'} · Effective {ex_date_str}",
-            "source_title": "Nasdaq Splits Calendar",
-            "source_url": "https://www.nasdaq.com/market-activity/stock-splits",
-        })
-
-    # ---------------- LAYER 1D: Official & Nasdaq Macro Calendar
-    seen_econ: Set[Tuple[str, str, str]] = set()
-    for m_item in OFFICIAL_MACRO_SCHEDULE:
-        md = date.fromisoformat(m_item["date"])
-        if start <= md <= end:
-            norm = _norm_econ_name(m_item["event"]).lower()
-            seen_econ.add((m_item["date"], m_item["country"], norm))
-            flag = COUNTRY_FLAG.get(m_item["country"], "🌐")
+        seen_splits: Set[Tuple[str, str]] = set()
+        for sp in splits_rows:
+            sym = sp["symbol"]
+            ex_date_str = sp.get("execution_date") or ""
+            if sym not in pool_set or not ex_date_str or (sym, ex_date_str) in seen_splits:
+                continue
+            try:
+                sd = date.fromisoformat(ex_date_str)
+            except ValueError:
+                continue
+            if not (start <= sd <= end):
+                continue
+            seen_splits.add((sym, ex_date_str))
+            bucket = "held" if sym in held_set else "watchlist"
             all_events.append({
-                "id": f"macro:{m_item['date']}:{norm[:24]}",
+                "id": f"split:{sym}:{ex_date_str}",
                 "layer": "L1_calendar",
-                "kind": "macro",
-                "bucket": "macro",
-                "symbol": "MACRO",
-                "name": m_item["country"],
-                "country": m_item["country"],
-                "flag": flag,
-                "date": m_item["date"],
+                "kind": "split",
+                "bucket": bucket,
+                "symbol": sym,
+                "name": sp.get("name") or names.get(sym) or sym,
+                "date": ex_date_str,
                 "date_precision": "exact",
                 "date_label": "",
-                "days_away": (md - start).days,
-                "gmt": m_item.get("gmt"),
-                "affected_symbols": sorted(pool_set),
-                "related_holdings": sorted(held_set),
-                "impact_level": "high",
-                "title_zh": f"{flag} {m_item['event']}",
-                "title_en": f"{flag} {m_item['event']}",
-                "detail_zh": m_item["note_zh"],
-                "detail_en": m_item["note_en"],
-                "source_title": "Official Fed / BLS / SEC Schedule",
-                "source_url": "",
+                "days_away": (sd - start).days,
+                "ratio": sp.get("ratio"),
+                "affected_symbols": [sym],
+                "related_holdings": [sym] if bucket == "held" else [],
+                "impact_level": "high" if bucket == "held" else "medium",
+                "title_zh": f"{sym} 股票拆分 ({sp.get('ratio') or ''})",
+                "title_en": f"{sym} Stock Split ({sp.get('ratio') or ''})",
+                "detail_zh": f"比例 {sp.get('ratio') or '—'} · 生效日 {ex_date_str}",
+                "detail_en": f"Ratio {sp.get('ratio') or '—'} · Effective {ex_date_str}",
+                "source_title": "Nasdaq Splits Calendar",
+                "source_url": "https://www.nasdaq.com/market-activity/stock-splits",
             })
 
-    for d, rows in econ_by_day:
-        d_str = d.isoformat()
-        for r in rows:
-            country = r.get("country") or ""
-            ev_name = (r.get("event") or "").strip()
-            if country not in events.ECON_COUNTRIES or not ev_name or not events.ECON_KEYWORDS.search(ev_name):
-                continue
-            # Keep timeline crisp: filter out noisy secondary sub-components & minor non-US releases
-            if re.search(r"(Continuing Jobless|4-Week Avg|GDP Sales|GDP Price Index|Consumer Credit|Inflation Expectation|Redbook|Bill Auction|Bond Auction|ISM .* (?:Employment|New Orders|Prices|Business Activity))", ev_name, re.I):
-                continue
-            if country != "United States" and not re.search(r"\b(Rate Decision|Interest Rate|ECB|BoE|BoJ|GDP|Exports|CPI)\b", ev_name, re.I):
-                continue
-            norm = _norm_econ_name(ev_name).lower()
-            if "pce" in norm:
-                norm = "core pce"
-            elif norm.startswith("gdp"):
-                norm = "gdp"
-            # Avoid duplicating official US CPI / Nonfarm / FOMC rows on the exact same date
-            if country == "United States" and any(
-                k[0] == d_str and (
-                    ("cpi" in norm and "cpi" in k[2])
-                    or (("nonfarm" in norm or "payroll" in norm) and "nonfarm" in k[2])
-                    or (("fomc" in norm or "rate decision" in norm) and "fomc" in k[2])
+        # ---------------- LAYER 1D: Official & Generated & Nasdaq Macro Calendar
+        seen_econ: Set[Tuple[str, str, str]] = set()
+        for m_item in OFFICIAL_MACRO_SCHEDULE + _generated_macro_schedule(start, end):
+            md = date.fromisoformat(m_item["date"])
+            if start <= md <= end:
+                norm = _norm_econ_name(m_item["event"]).lower()
+                key_e = (m_item["date"], m_item["country"], norm)
+                if key_e in seen_econ:
+                    continue
+                seen_econ.add(key_e)
+                flag = COUNTRY_FLAG.get(m_item["country"], "🌐")
+                all_events.append({
+                    "id": f"macro:{m_item['date']}:{norm[:24]}",
+                    "layer": "L1_calendar",
+                    "kind": "macro",
+                    "bucket": "macro",
+                    "symbol": "MACRO",
+                    "name": m_item["country"],
+                    "country": m_item["country"],
+                    "flag": flag,
+                    "date": m_item["date"],
+                    "date_precision": "exact",
+                    "date_label": "",
+                    "days_away": (md - start).days,
+                    "gmt": m_item.get("gmt"),
+                    "affected_symbols": sorted(pool_set),
+                    "related_holdings": sorted(held_set),
+                    "impact_level": "high",
+                    "title_zh": f"{flag} {m_item['event']}",
+                    "title_en": f"{flag} {m_item['event']}",
+                    "detail_zh": m_item["note_zh"],
+                    "detail_en": m_item["note_en"],
+                    "source_title": "Official Fed / BLS / SEC Schedule",
+                    "source_url": "",
+                })
+
+        for d, rows in econ_by_day:
+            d_str = d.isoformat()
+            for r in rows:
+                country = r.get("country") or ""
+                ev_name = (r.get("event") or "").strip()
+                if country not in events.ECON_COUNTRIES or not ev_name or not events.ECON_KEYWORDS.search(ev_name):
+                    continue
+                # Keep timeline crisp: filter out noisy secondary sub-components & minor non-US releases
+                if re.search(r"(Continuing Jobless|4-Week Avg|GDP Sales|GDP Price Index|Consumer Credit|Inflation Expectation|Redbook|Bill Auction|Bond Auction|Interest Rate Projection|ISM .* (?:Employment|New Orders|Prices|Business Activity))", ev_name, re.I):
+                    continue
+                if country != "United States" and not re.search(r"\b(Rate Decision|Interest Rate|ECB|BoE|BoJ|GDP|Exports|CPI)\b", ev_name, re.I):
+                    continue
+                norm = _norm_econ_name(ev_name).lower()
+                if "pce" in norm:
+                    norm = "core pce"
+                elif norm.startswith("gdp"):
+                    norm = "gdp"
+                # Avoid duplicating official US CPI / Nonfarm / FOMC rows on the exact same date
+                if country == "United States" and any(
+                    k[0] == d_str and (
+                        ("cpi" in norm and "cpi" in k[2])
+                        or (("nonfarm" in norm or "payroll" in norm) and "nonfarm" in k[2])
+                        or (("fomc" in norm or "rate decision" in norm) and "fomc" in k[2])
+                    )
+                    for k in seen_econ
+                ):
+                    continue
+                if (d_str, country, norm) in seen_econ:
+                    continue
+                seen_econ.add((d_str, country, norm))
+                flag = COUNTRY_FLAG.get(country, "🌐")
+                major_macro = bool(re.search(r"\b(CPI|PCE|Nonfarm|Payrolls?|FOMC|Rate Decision|GDP|ISM)\b", ev_name, re.I))
+                parts_zh, parts_en = [], []
+                if r.get("gmt"):
+                    parts_zh.append(f"{r['gmt']} GMT")
+                    parts_en.append(f"{r['gmt']} GMT")
+                if r.get("consensus"):
+                    parts_zh.append(f"预期 {r['consensus']}")
+                    parts_en.append(f"Consensus {r['consensus']}")
+                if r.get("previous"):
+                    parts_zh.append(f"前值 {r['previous']}")
+                    parts_en.append(f"Prev {r['previous']}")
+                aff_syms = sorted(pool_set) if (country == "United States" and major_macro) else (
+                    [s for s in ("TSM", "SKHY", "NVDA", "AMD", "AVGO", "MU", "INTC", "ASML") if s in pool_set]
+                    if country in ("South Korea", "Taiwan")
+                    else [s for s in ("QQQ", "SPY") if s in pool_set]
                 )
-                for k in seen_econ
-            ):
+                all_events.append({
+                    "id": f"econ:{d_str}:{country}:{norm[:24]}",
+                    "layer": "L1_calendar",
+                    "kind": "macro",
+                    "bucket": "macro",
+                    "symbol": "MACRO",
+                    "name": country,
+                    "country": country,
+                    "flag": flag,
+                    "date": d_str,
+                    "date_precision": "exact",
+                    "date_label": "",
+                    "days_away": (d - start).days,
+                    "gmt": r.get("gmt"),
+                    "consensus": r.get("consensus"),
+                    "previous": r.get("previous"),
+                    "affected_symbols": aff_syms,
+                    "related_holdings": [s for s in aff_syms if s in held_set],
+                    "impact_level": "high" if (major_macro and country == "United States") else "medium",
+                    "title_zh": f"{flag} {country} · {ev_name}",
+                    "title_en": f"{flag} {country} · {ev_name}",
+                    "detail_zh": " · ".join(parts_zh) or country,
+                    "detail_en": " · ".join(parts_en) or country,
+                    "source_title": "Nasdaq Economic Calendar",
+                    "source_url": "https://www.nasdaq.com/market-activity/economic-calendar",
+                })
+
+        # ---------------- LAYERS 2 & 3: Pre-collected Extracted & Web-Swept Catalysts
+        for row in _stored_catalysts(start, end, path=path):
+            sym = row["symbol"]
+            if sym != "MACRO" and sym not in pool_set and sym not in events.BELLWETHERS:
                 continue
-            if (d_str, country, norm) in seen_econ:
+            if _is_routine_sec_row(row):
                 continue
-            seen_econ.add((d_str, country, norm))
-            flag = COUNTRY_FLAG.get(country, "🌐")
-            major_macro = bool(re.search(r"\b(CPI|PCE|Nonfarm|Payrolls?|FOMC|Rate Decision|GDP|ISM)\b", ev_name, re.I))
-            parts_zh, parts_en = [], []
-            if r.get("gmt"):
-                parts_zh.append(f"{r['gmt']} GMT")
-                parts_en.append(f"{r['gmt']} GMT")
-            if r.get("consensus"):
-                parts_zh.append(f"预期 {r['consensus']}")
-                parts_en.append(f"Consensus {r['consensus']}")
-            if r.get("previous"):
-                parts_zh.append(f"前值 {r['previous']}")
-                parts_en.append(f"Prev {r['previous']}")
-            aff_syms = sorted(pool_set) if (country == "United States" and major_macro) else (
-                [s for s in ("TSM", "SKHY", "NVDA", "AMD", "AVGO", "MU", "INTC", "ASML") if s in pool_set]
-                if country in ("South Korea", "Taiwan")
-                else [s for s in ("QQQ", "SPY") if s in pool_set]
-            )
+            if CLICKBAIT_TITLE_RE.search(row.get("title_en") or "") or _url_domain(row.get("source_url") or "") in LOW_QUALITY_DOMAINS:
+                continue
+            ed = date.fromisoformat(row["event_date"])
+            # Skip L2/L3 earnings chatter within +/- 5 days of an authoritative L1 earnings date
+            combo_title = f"{row['title_en']} {row['title_zh']}"
+            if any(abs((ed - ld).days) <= 5 for ld in l1_earn_dates.get(sym, [])) and EARNINGS_NOISE_RE.search(combo_title):
+                continue
+            bucket = "macro" if sym == "MACRO" else ("held" if sym in held_set else ("watchlist" if sym in watch_set else "bellwether"))
+            aff = [s for s in (row.get("affected_symbols") or []) if s in pool_set]
+            if sym in pool_set and sym not in aff:
+                aff = [sym] + aff
+            if sym == "MACRO" and not aff:
+                aff = sorted(pool_set)
+            if not aff and sym in events.BELLWETHERS:
+                rel_all, _, _ = _related_symbols(sym, pool_set)
+                aff = rel_all
+            rel_held = [s for s in aff if s in held_set]
             all_events.append({
-                "id": f"econ:{d_str}:{country}:{norm[:24]}",
-                "layer": "L1_calendar",
-                "kind": "macro",
-                "bucket": "macro",
-                "symbol": "MACRO",
-                "name": country,
-                "country": country,
-                "flag": flag,
-                "date": d_str,
-                "date_precision": "exact",
-                "date_label": "",
-                "days_away": (d - start).days,
-                "gmt": r.get("gmt"),
-                "consensus": r.get("consensus"),
-                "previous": r.get("previous"),
-                "affected_symbols": aff_syms,
-                "related_holdings": [s for s in aff_syms if s in held_set],
-                "impact_level": "high" if (major_macro and country == "United States") else "medium",
-                "title_zh": f"{flag} {country} · {ev_name}",
-                "title_en": f"{flag} {country} · {ev_name}",
-                "detail_zh": " · ".join(parts_zh) or country,
-                "detail_en": " · ".join(parts_en) or country,
-                "source_title": "Nasdaq Economic Calendar",
-                "source_url": "https://www.nasdaq.com/market-activity/economic-calendar",
+                "id": f"col:{row['id']}",
+                "layer": row["layer"],
+                "kind": row["kind"],
+                "bucket": bucket,
+                "symbol": sym,
+                "name": names.get(sym) or sym,
+                "date": row["event_date"],
+                "date_precision": row.get("date_precision") or "exact",
+                "date_label": row.get("date_label") or "",
+                "days_away": (ed - start).days,
+                "weight_pct": round(held_map[sym]["weight"], 1) if sym in held_map and held_map[sym].get("weight") is not None else None,
+                "affected_symbols": aff,
+                "related_holdings": rel_held,
+                "impact_level": row.get("impact_level") or "medium",
+                "title_zh": row["title_zh"],
+                "title_en": row["title_en"],
+                "detail_zh": row["detail_zh"],
+                "detail_en": row["detail_en"],
+                "source_title": row.get("source_title") or "",
+                "source_url": row.get("source_url") or "",
             })
 
-    # ---------------- LAYERS 2 & 3: Pre-collected Extracted & Web-Swept Catalysts
-    for row in _stored_catalysts(start, end, path=path):
-        sym = row["symbol"]
-        if sym != "MACRO" and sym not in pool_set and sym not in events.BELLWETHERS:
-            continue
-        # Skip if L2/L3 mistakenly extracted a plain earnings row already covered by L1
-        if (sym, row["event_date"][:7]) in l1_earn_keys and re.search(r"\b(earnings|q[1-4]\s+results)\b|财报", row["title_en"] + row["title_zh"], re.I):
-            continue
-        ed = date.fromisoformat(row["event_date"])
-        bucket = "macro" if sym == "MACRO" else ("held" if sym in held_set else ("watchlist" if sym in watch_set else "bellwether"))
-        aff = [s for s in (row.get("affected_symbols") or []) if s in pool_set]
-        if sym in pool_set and sym not in aff:
-            aff = [sym] + aff
-        if sym == "MACRO" and not aff:
-            aff = sorted(pool_set)
-        if not aff and sym in events.BELLWETHERS:
-            rel_all, _, _ = _related_symbols(sym, pool_set)
-            aff = rel_all
-        rel_held = [s for s in aff if s in held_set]
-        all_events.append({
-            "id": f"col:{row['id']}",
-            "layer": row["layer"],
-            "kind": row["kind"],
-            "bucket": bucket,
-            "symbol": sym,
-            "name": names.get(sym) or sym,
-            "date": row["event_date"],
-            "date_precision": row.get("date_precision") or "exact",
-            "date_label": row.get("date_label") or "",
-            "days_away": (ed - start).days,
-            "weight_pct": round(held_map[sym]["weight"], 1) if sym in held_map and held_map[sym].get("weight") is not None else None,
-            "affected_symbols": aff,
-            "related_holdings": rel_held,
-            "impact_level": row.get("impact_level") or "medium",
-            "title_zh": row["title_zh"],
-            "title_en": row["title_en"],
-            "detail_zh": row["detail_zh"],
-            "detail_en": row["detail_en"],
-            "source_title": row.get("source_title") or "",
-            "source_url": row.get("source_url") or "",
-        })
+        # Deduplicate across all layers (L1 / L3 / L2) and fold redundant sources
+        all_events = _dedupe_events(all_events, pool_set=pool_set, held_set=held_set)
 
-    bucket_rank = {"held": 0, "watchlist": 1, "macro": 2, "bellwether": 3}
-    layer_rank = {"L1_calendar": 0, "L3_web": 1, "L2_extracted": 2}
-    all_events.sort(key=lambda x: (x["date"], bucket_rank.get(x["bucket"], 9), layer_rank.get(x["layer"], 9), x.get("symbol") or ""))
+        # Filter user-dismissed catalysts
+        dismissed_ids, dismissed_sigs = _load_dismissed(path)
+        dismissed_count = len(dismissed_ids)
+        if dismissed_ids or dismissed_sigs:
+            all_events = [
+                ev for ev in all_events
+                if ev.get("id") not in dismissed_ids and ev.get("event_sig") not in dismissed_sigs
+            ]
 
-    # ---------------- Build Per-Stock Catalyst Map for EVERY Holding & Watchlist Stock
-    co_keywords = {
-        "INTC": ("intel", "英特尔"),
-        "SKHY": ("sk hynix", "hynix", "海力士"),
-        "TSM": ("tsmc", "台积电"),
-        "STX": ("seagate", "希捷"),
-        "GOOGL": ("google", "alphabet", "waymo", "谷歌"),
-    }
-    per_stock: Dict[str, Dict[str, Any]] = {}
-    for m in symbols_meta:
-        sym = m["symbol"]
-        kws = co_keywords.get(sym, (sym.lower(),))
-        direct: List[Dict[str, Any]] = []
-        spillover: List[Dict[str, Any]] = []
-        macro_list: List[Dict[str, Any]] = []
-        for ev in all_events:
-            title_combo = f"{ev.get('title_en') or ''} {ev.get('title_zh') or ''}".lower()
-            named_in_title = sym in (ev.get("affected_symbols") or []) and any(k in title_combo for k in kws)
-            if ev["symbol"] == sym or sym in (ev.get("direct_symbols") or []) or (ev["layer"] != "L1_calendar" and named_in_title):
-                direct.append(ev)
-            elif ev["bucket"] == "macro" and (ev["impact_level"] == "high" or ev["kind"] == "policy") and sym in (ev.get("affected_symbols") or []):
-                macro_list.append(ev)
-            elif sym in (ev.get("affected_symbols") or []):
-                spillover.append(ev)
-        per_stock[sym] = {
-            **m,
-            "direct_count": len(direct),
-            "spillover_count": len(spillover),
-            "macro_count": len(macro_list),
-            "total_count": len(direct) + len(spillover) + len(macro_list),
-            "next_direct": direct[0] if direct else None,
-            "direct": direct,
-            "spillover": spillover[:20],
-            "macro": macro_list[:16],
-        }
+        bucket_rank = {"held": 0, "watchlist": 1, "macro": 2, "bellwether": 3}
+        layer_rank = {"L1_calendar": 0, "L3_web": 1, "L2_extracted": 2}
+        all_events.sort(key=lambda x: (x["date"], bucket_rank.get(x["bucket"], 9), layer_rank.get(x["layer"], 9), x.get("symbol") or ""))
+
+        # ---------------- Build Per-Stock Catalyst Map for EVERY Holding & Watchlist Stock
+        per_stock: Dict[str, Dict[str, Any]] = {}
+        for m in symbols_meta:
+            sym = m["symbol"]
+            aliases = _company_aliases(sym, m.get("name") or "")
+            direct: List[Dict[str, Any]] = []
+            spillover: List[Dict[str, Any]] = []
+            macro_list: List[Dict[str, Any]] = []
+            for ev in all_events:
+                title_combo = f"{ev.get('title_en') or ''} {ev.get('title_zh') or ''}"
+                named_in_title = sym in (ev.get("affected_symbols") or []) and any(_text_mentions_alias(title_combo, a) for a in aliases)
+                if ev["symbol"] == sym or sym in (ev.get("direct_symbols") or []) or (ev["layer"] != "L1_calendar" and named_in_title):
+                    direct.append(ev)
+                elif ev["bucket"] == "macro" and (ev["impact_level"] == "high" or ev["kind"] == "policy") and sym in (ev.get("affected_symbols") or []):
+                    macro_list.append(ev)
+                elif sym in (ev.get("affected_symbols") or []):
+                    spillover.append(ev)
+            per_stock[sym] = {
+                **m,
+                "direct_count": len(direct),
+                "spillover_count": len(spillover),
+                "macro_count": len(macro_list),
+                "total_count": len(direct) + len(spillover) + len(macro_list),
+                "next_direct": direct[0] if direct else None,
+                "direct": direct,
+                "spillover": spillover[:20],
+                "macro": macro_list[:16],
+            }
+
+        with _feed_cache_lock:
+            if len(_feed_cache) >= 16:
+                _feed_cache.clear()
+            _feed_cache[cache_key] = (
+                time.time(),
+                {
+                    "all_events": all_events,
+                    "per_stock": per_stock,
+                    "gaps": gaps,
+                    "dismissed_count": dismissed_count,
+                    "calendar_coverage_days": calendar_coverage_days,
+                },
+            )
 
     # Filter timeline to requested `scope` / `symbols`
     def _matches_scope(ev: Dict[str, Any]) -> bool:
@@ -1987,254 +2693,9 @@ def upcoming_feed(
             "watch_events": len(watch_direct),
             "next_held": held_direct[0] if held_direct else None,
             "next_watch": watch_direct[0] if watch_direct else None,
+            "dismissed_count": dismissed_count,
+            "calendar_coverage_days": calendar_coverage_days,
         },
         "timeline": timeline,
         "data_gaps": gaps,
     }
-
-
-# ---------------------------------------------------------------- Search & Interactive AI Query
-
-def list_queries(limit: int = 12, path: Optional[Path] = None) -> List[Dict[str, Any]]:
-    conn = _conn(path)
-    try:
-        rows = conn.execute(
-            "SELECT * FROM catalyst_queries ORDER BY created_at DESC, id DESC LIMIT ?",
-            (max(1, min(int(limit), 50)),),
-        ).fetchall()
-    finally:
-        conn.close()
-    out = []
-    for r in rows:
-        d = dict(r)
-        d["symbols"] = json.loads(d["symbols"]) if d.get("symbols") else []
-        d["sources"] = json.loads(d["sources"]) if d.get("sources") else []
-        out.append(d)
-    return out
-
-
-def delete_query(qid: Optional[int] = None, clear_all: bool = False, path: Optional[Path] = None) -> None:
-    conn = _conn(path)
-    try:
-        if clear_all:
-            conn.execute("DELETE FROM catalyst_queries")
-        elif qid is not None:
-            conn.execute("DELETE FROM catalyst_queries WHERE id = ?", (int(qid),))
-        conn.commit()
-    finally:
-        conn.close()
-
-
-def _save_query(record: Dict[str, Any], path: Optional[Path] = None) -> int:
-    conn = _conn(path)
-    try:
-        cur = conn.execute(
-            "INSERT INTO catalyst_queries(created_at, question, scope, days, symbols, mode, lang, answer, sources, model, elapsed_s) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                record["created_at"], record["question"], record["scope"], record["days"],
-                json.dumps(record.get("symbols") or []), record["mode"], record["lang"],
-                record["answer"], json.dumps(record.get("sources") or [], ensure_ascii=False),
-                record.get("model"), record["elapsed_s"],
-            ),
-        )
-        qid = cur.lastrowid
-        conn.execute(
-            "DELETE FROM catalyst_queries WHERE id NOT IN (SELECT id FROM catalyst_queries ORDER BY created_at DESC, id DESC LIMIT 40)"
-        )
-        conn.commit()
-        return int(qid)
-    finally:
-        conn.close()
-
-
-def _detect_mentioned_symbols(question: str, known: Set[str]) -> List[str]:
-    tokens = {t.upper() for t in re.findall(r"\b[A-Za-z]{2,5}\b", question or "")}
-    return sorted(tokens & known)
-
-
-def query_catalysts(
-    question: str,
-    scope: str = "all",
-    days: int = 30,
-    symbols: Optional[List[str]] = None,
-    mode: str = "fast",
-    lang: str = "zh",
-    path: Optional[Path] = None,
-) -> Dict[str, Any]:
-    """Answer a question over the 3-layer pre-collected catalyst store + live web RSS / Claude search."""
-    q = (question or "").strip()
-    if not q:
-        raise ValueError("Please enter a question to query upcoming events")
-    if len(q) > 800:
-        q = q[:800]
-
-    days = max(3, min(int(days or 30), 180))
-    mode = "web" if mode == "web" else "fast"
-    has_cjk = bool(re.search(r"[\u4e00-\u9fff]", q))
-    out_lang = "zh" if (has_cjk or lang != "en") else "en"
-
-    t0 = time.time()
-    feed = upcoming_feed(scope=scope, days=days, symbols=symbols, include_bellwethers=True, path=path)
-    all_known = {m["symbol"] for m in feed["symbols_meta"]} | set(events.BELLWETHERS)
-    mentioned = _detect_mentioned_symbols(q, all_known)
-    if mentioned and not set(mentioned).issubset({e.get("symbol") for e in feed["timeline"]}):
-        feed = upcoming_feed(scope="all", days=days, include_bellwethers=True, path=path)
-
-    held_summary = [m for m in feed["symbols_meta"] if m["bucket"] == "held"]
-    watch_summary = [m for m in feed["symbols_meta"] if m["bucket"] == "watchlist"]
-
-    prioritized_events = sorted(
-        feed["timeline"],
-        key=lambda e: (
-            0 if e["bucket"] in ("held", "watchlist") or e["layer"] in ("L2_extracted", "L3_web")
-            else (1 if e.get("impact_level") == "high" else 2),
-            e["date"],
-        ),
-    )[:65]
-    prioritized_events.sort(key=lambda e: e["date"])
-    compact_events = [
-        {k: e[k] for k in ("date", "days_away", "layer", "kind", "bucket", "symbol", "title_en", "detail_en", "implied_move_pct", "affected_symbols")
-         if e.get(k) not in (None, [], "")}
-        for e in prioritized_events
-    ]
-    snapshot_payload = {
-        "window": {"from": feed["from"], "to": feed["to"], "days": days, "scope": scope},
-        "holdings": held_summary,
-        "watchlist": watch_summary,
-        "collected_events_3layers": compact_events,
-    }
-
-    lang_rule = (
-        "请使用清晰、专业的简体中文回答（股票代码保留英文，如 TSM、NVDA）。"
-        if out_lang == "zh"
-        else "Write clearly and concisely in English."
-    )
-
-    answer_text = ""
-    sources_out: List[Dict[str, Any]] = []
-    model_used = mode
-
-    fallback_note = ""
-    if mode == "web":
-        from . import briefs
-        if briefs.find_claude():
-            web_prompt = f"""You are a quantitative catalyst analyst for the user's portfolio and watchlist.
-{lang_rule}
-
-Below is the 3-layer pre-collected snapshot of the user's holdings, watchlist, and upcoming events ({feed['from']} to {feed['to']}).
-Use WebSearch (4 to 8 targeted searches) to supplement any fresh developments, unscheduled conferences, regulatory rulings, or Wall Street consensus expectations relevant to the user's question.
-
-User question: {q}
-
-Structure concisely in Markdown:
-1. 核心结论 / Bottom line
-2. 关键事件时间线 / Catalyst timeline (exact dates, layer/type, consensus & implied moves)
-3. 对持仓与 Watchlist 的影响传导 / Impact & supply-chain spillover (distinguish Held vs Watchlist)
-4. 风险与观察点 / Key risks
-
-Reply in this exact format:
-=====ANSWER=====
-(Markdown answer)
-=====SOURCES=====
-- [Source title](https://...)
-
-SNAPSHOT (JSON):
-{json.dumps(snapshot_payload, ensure_ascii=False, separators=(",", ":"))}
-"""
-            try:
-                out = briefs.run_claude(web_prompt)
-                raw = out.get("result") or ""
-                parts = re.split(r"^=====([A-Z_]+)=====\s*$", raw, flags=re.M)
-                blocks = {parts[i]: parts[i + 1].strip() for i in range(1, len(parts) - 1, 2)}
-                answer_text = blocks.get("ANSWER") or raw.strip()
-                sources_out = [
-                    {"id": idx, "title": m.group(1).strip(), "url": m.group(2).strip()}
-                    for idx, m in enumerate(re.finditer(r"\[([^\]]+)\]\((https?://[^)\s]+)\)", blocks.get("SOURCES", "")), 1)
-                ]
-                models = list((out.get("modelUsage") or {}).keys())
-                model_used = ",".join(models) if models else "claude-web"
-            except Exception as web_exc:  # noqa: BLE001
-                print(f"[catalysts] web query fallback to live RSS + local LLM: {web_exc}")
-                mode = "fast"
-                fallback_note = (
-                    "> ℹ️ *Claude CLI 当前额度暂满，已自动切换为 **实时全网新闻检索 + 三层预抓库 + 本地大模型** 完成分析。*\n\n"
-                    if out_lang == "zh"
-                    else "> ℹ️ *Claude CLI quota is temporarily reached; automatically answered using **Live Web News RSS + 3-Layer Catalyst DB + Local LLM**.*\n\n"
-                )
-        else:
-            mode = "fast"
-
-    if mode == "fast":
-        from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
-
-        # Combine sources from pre-collected L2/L3 events + a fast live Google News RSS query on the question!
-        rss_syms = mentioned[:4] or [h["symbol"] for h in held_summary[:4]]
-        rss_q = f"({' OR '.join(rss_syms)}) (upcoming OR conference OR earnings OR tariff OR launch OR outlook) when:7d" if rss_syms else f"{q} stock upcoming catalyst"
-        live_rss = fetch_google_news_rss(rss_q, max_items=8, path=path)
-
-        source_pool: List[Dict[str, Any]] = []
-        seen_u: Set[str] = set()
-        for ev in feed["timeline"]:
-            if ev["layer"] in ("L2_extracted", "L3_web") and ev.get("source_url") and ev["source_url"] not in seen_u:
-                seen_u.add(ev["source_url"])
-                source_pool.append({
-                    "symbol": ev["symbol"],
-                    "date": ev["date"],
-                    "title": f"[{ev['symbol']}] {ev['title_en']} — {ev['detail_en']}",
-                    "url": ev["source_url"],
-                })
-        for r in live_rss:
-            if r["url"] not in seen_u:
-                seen_u.add(r["url"])
-                source_pool.append({
-                    "symbol": "",
-                    "date": r["date"],
-                    "title": f"{r['source']}: {r['title']}",
-                    "url": r["url"],
-                })
-
-        numbered_sources = [{**s, "id": i} for i, s in enumerate(source_pool[:12], 1)]
-        news_block = "\n".join(f"[{s['id']}] ({s['date']}) {s['title']}" for s in numbered_sources)
-
-        sys_msg = f"""You are a quantitative equity catalyst analyst for the user's portfolio (`holdings`) and `watchlist`.
-{lang_rule}
-
-Rules:
-1. Ground all dates, consensus EPS/revenue, dividends, and options-implied moves in `SNAPSHOT_3LAYERS` and `LIVE_SOURCES`. Never invent dates.
-2. Cite external news / catalyst claims inline as [1], [2], etc. matching `LIVE_SOURCES`.
-3. Explicitly distinguish **Held stocks (持仓)** from **Watchlist stocks (观察池)**, and highlight supply-chain spillover from Watchlist/sector leaders to Held positions.
-4. Format cleanly in Markdown with short headings and bullet points."""
-
-        user_msg = (
-            f"SNAPSHOT_3LAYERS (JSON):\n{json.dumps(snapshot_payload, ensure_ascii=False, separators=(',', ':'))}\n\n"
-            f"LIVE_SOURCES:\n{news_block or '(none)'}\n\n"
-            f"USER_QUESTION: {q}"
-        )
-        llm = _get_llm(temperature=0.2)
-        model_name = str(getattr(llm, "model_name", "") or getattr(llm, "model", "") or "local-llm")
-        messages = [SystemMessage(content=sys_msg), HumanMessage(content=user_msg)]
-        if "qwen" in model_name.lower():
-            messages.append(AIMessage(content="<think>\n\n</think>\n\n"))
-        raw_ans = llm.invoke(messages).content or ""
-        answer_text = fallback_note + re.sub(r"^<think>.*?</think>\s*", "", raw_ans.strip(), flags=re.S)
-        cited_nums = {int(x) for x in re.findall(r"\[(\d+)\]", answer_text)}
-        sources_out = [s for s in numbered_sources if s["id"] in cited_nums and s.get("url")] or [s for s in numbered_sources[:5] if s.get("url")]
-        model_used = model_name
-
-    elapsed = round(time.time() - t0, 2)
-    record = {
-        "created_at": time.time(),
-        "question": q,
-        "scope": scope,
-        "days": days,
-        "symbols": symbols or mentioned,
-        "mode": mode,
-        "lang": out_lang,
-        "answer": answer_text,
-        "sources": sources_out,
-        "model": model_used,
-        "elapsed_s": elapsed,
-    }
-    record["id"] = _save_query(record, path=path)
-    return record

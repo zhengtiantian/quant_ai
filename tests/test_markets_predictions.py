@@ -50,6 +50,27 @@ class ParseTest(unittest.TestCase):
         self.assertIn(".KQ11", ALLOWED)
         self.assertEqual(ALLOWED[".SOX"][1], "US")
 
+    def test_drops_wide_reverse_buffer_us_holiday_and_duplicates(self):
+        # 2026-11-26 is Thanksgiving (US holiday)
+        thanksgiving_issued = date(2026, 11, 24)
+        text = "\n".join([
+            line(symbol="INTC", date="2026-11-25", op=">=", threshold=-5.0),     # uninformative wide reverse buffer
+            line(symbol="INTC", date="2026-11-25", op="<=", threshold=4.0),      # uninformative wide reverse buffer
+            line(symbol="INTC", date="2026-11-25", op="abs<=", threshold=12.0),  # uninformative wide abs<=
+            line(symbol="INTC", date="2026-11-26", op="<=", threshold=-2.0),     # US holiday
+            line(symbol="INTC", date="2026-11-25", op="<=", threshold=-2.0),     # valid
+            line(symbol="INTC", date="2026-11-25", op="<=", threshold=-1.5),     # duplicate same sym+date+op in brief
+            line(symbol="LRCX", date="2026-11-25", op="<=", threshold=-2.0),     # already in existing_keys
+        ])
+        good, dropped = pr.parse_block(text, ALLOWED, thanksgiving_issued, existing_keys={("LRCX", "2026-11-25")})
+        self.assertEqual([(g["symbol"], g["threshold"]) for g in good], [("INTC", -2.0)])
+        self.assertEqual(len(dropped), 6)
+
+    def test_early_close_session_ts(self):
+        # 2026-11-27 is day after Thanksgiving (closes 13:00 ET)
+        expected = datetime(2026, 11, 27, 13, 0, tzinfo=ZoneInfo("America/New_York")).timestamp()
+        self.assertEqual(pr._close_ts("US", date(2026, 11, 27)), expected)
+
 
 BARS = {"barData": {"priceBars": [
     {"tradeTime": "20261021000000", "close": "10160.0"},
@@ -102,6 +123,58 @@ class ScoreTest(unittest.TestCase):
         pr.save(3, "us", good, self.path)
         self.assertEqual(len(pr.for_brief(3, self.path)), 1)
 
+    def test_score_due_caches_day_change_for_duplicate_symbol_date(self):
+        good, _ = pr.parse_block(line(), ALLOWED, ISSUED)
+        pr.save(1, "us", good, self.path)
+        pr.save(2, "flash", good, self.path)
+        close = datetime(2026, 10, 23, 15, 30, tzinfo=ZoneInfo("Asia/Tokyo")).timestamp()
+        with mock.patch.object(pr, "day_change", return_value=-4.0) as dc:
+            self.assertEqual(pr.score_due(self.path, now=close + pr.SCORE_DELAY + 1), 2)
+        self.assertEqual(dc.call_count, 1)
+
+    def test_scorecard_excludes_legacy_dedupes_horizons_and_builds_feedback(self):
+        conn = pr._conn(self.path)
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS briefs (id INTEGER PRIMARY KEY, kind TEXT, session_date TEXT, topic TEXT)"
+        )
+        conn.execute("INSERT INTO briefs VALUES (1, 'outlook', '2026-10-21', '')")
+        conn.execute("INSERT INTO briefs VALUES (2, 'flash', '2026-10-21', 'NVDA')")
+        conn.execute("INSERT INTO briefs VALUES (3, 'advisor', '2026-10-21', 'NVDA')")
+        now = pr.time.time()
+        rows = [
+            # 10 active calls across T+1 and T+2+, with duplicate identical call on brief 2
+            (1, "outlook", "INTC", "Intel", "US", "2026-10-22", "<=", -2.0, 0.7, "z", "e", "miss", 1.0, now, now - 100),
+            (2, "flash", "INTC", "Intel", "US", "2026-10-22", "<=", -2.0, 0.7, "z", "e", "miss", 1.0, now, now - 90),
+            (1, "outlook", ".SOX", "SOX", "US", "2026-10-23", "abs<=", 2.0, 0.7, "z", "e", "miss", 3.5, now, now - 80),
+            (1, "outlook", "NVDA", "Nvidia", "US", "2026-10-23", ">=", 1.0, 0.65, "z", "e", "hit", 2.0, now, now - 70),
+            (1, "outlook", "LRCX", "Lam", "US", "2026-10-23", "<=", -1.0, 0.65, "z", "e", "miss", 0.5, now, now - 60),
+            (1, "outlook", "8035.T", "TEL", "TSE", "2026-10-23", "<=", -1.0, 0.65, "z", "e", "miss", 0.1, now, now - 50),
+            (2, "flash", "NVDA", "Nvidia", "US", "2026-10-21", "<=", -2.0, 0.65, "z", "e", "hit", -3.0, now, now - 40),
+            (2, "flash", "LRCX", "Lam", "US", "2026-10-21", "<=", -2.0, 0.65, "z", "e", "hit", -2.5, now, now - 30),
+            (2, "flash", "8035.T", "TEL", "TSE", "2026-10-22", "<=", -2.0, 0.65, "z", "e", "hit", -2.2, now, now - 20),
+            (2, "flash", ".KS11", "KOSPI", "KOSPI", "2026-10-22", "<=", -1.0, 0.65, "z", "e", "hit", -1.4, now, now - 10),
+            # legacy advisor row (should be excluded by default)
+            (3, "advisor", "NVDA", "Nvidia", "US", "2026-10-22", ">=", 1.0, 0.9, "z", "e", "hit", 2.0, now, now - 5),
+        ]
+        conn.executemany(
+            "INSERT INTO predictions(brief_id, kind, symbol, name, exchange, target_date, op, threshold, confidence, text_zh, text_en, status, actual, scored_at, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            rows,
+        )
+        conn.commit()
+        conn.close()
+
+        card = pr.scorecard(self.path)
+        self.assertEqual(card["legacy_excluded"], 1)
+        self.assertEqual(card["overall"]["scored"], 10)
+        self.assertEqual(card["deduped_overall"]["scored"], 9)
+        self.assertIn("T+0", card["by_horizon"])
+        self.assertIn("T+2+", card["by_horizon"])
+        self.assertEqual(card["by_horizon"]["T+2+"]["hits"], 1)
+        fb = pr.calibration_feedback("outlook", path=self.path)
+        self.assertIsNotNone(fb)
+        self.assertIn("[OVERCONFIDENT]", fb)
+
 
 class EventsTest(unittest.TestCase):
     def setUp(self):
@@ -133,12 +206,19 @@ class EventsTest(unittest.TestCase):
         self.assertEqual(im.call_count, 2)
 
     def test_big_moves_only_outside_regular_hours(self):
-        q = {"LRCX": {"session": "post", "session_change_pct": -7.4, "price": 1, "regular_price": 1.1},
-             "NVDA": {"session": "post", "session_change_pct": 2.0},
-             "AMD": {"session": "regular", "session_change_pct": -9.0},
-             "MU": {"session": "pre", "session_change_pct": 6.0, "stale": True}}
+        q = {"LRCX": {"session": "post", "session_change_pct": -7.4, "price": 100.0, "regular_price": 108.0},
+             "NVDA": {"session": "post", "session_change_pct": 2.0, "price": 102.0, "regular_price": 100.0},
+             "AMD": {"session": "regular", "session_change_pct": -9.0, "price": 91.0, "regular_price": 100.0},
+             "MU": {"session": "pre", "session_change_pct": 6.0, "price": 106.0, "regular_price": 100.0, "stale": True},
+             "KLAC": {"session": "pre", "session_change_pct": -5.7, "price": 154.06, "regular_price": 154.06},  # 04:00 ET stale % false trigger
+             "ASML": {"session": "overnight", "session_change_pct": 5.5, "price": 105.5, "regular_price": 100.0}}
         with mock.patch.object(events.pf, "get_quotes", return_value=q):
-            self.assertEqual([m["symbol"] for m in events.big_moves(self.path)], ["LRCX"])
+            self.assertEqual([m["symbol"] for m in events.big_moves(self.path)], ["LRCX", "ASML"])
+
+    def test_trading_days_skips_us_holidays(self):
+        # 2026-11-26 is Thanksgiving
+        days = events.trading_days(date(2026, 11, 25), 3)
+        self.assertEqual(days, [date(2026, 11, 25), date(2026, 11, 27), date(2026, 11, 30)])
 
     def test_calendar_is_cached(self):
         with mock.patch.object(events.pf, "_get_json", return_value={"data": {"rows": [{"symbol": "LRCX", "time": "time-after-hours"}]}}) as g:

@@ -485,35 +485,6 @@ def get_feature_history(symbol: str, fields: str, days: int = 90) -> str:
         return out
 
 
-@mcp.tool(annotations=READ_ONLY)
-def get_latest_signals(limit: int = 10) -> str:
-    """Latest ranked daily trading signals from the Ridge + LightGBM ensemble.
-
-    Args:
-        limit: How many top-ranked signals to return (default 10).
-    """
-    with _track("get_latest_signals") as tr:
-        out = _get("/api/signals/latest", {"limit": limit})
-        if out is None:
-            tr["error"] = True
-            return _unavailable("/api/signals/latest")
-        return out
-
-
-@mcp.tool(annotations=READ_ONLY)
-def get_positions() -> str:
-    """Rule-generated paper positions with entry price, current price, and P&L.
-
-    For what the user actually owns, use get_my_holdings instead.
-    """
-    with _track("get_positions") as tr:
-        out = _get("/api/positions")
-        if out is None:
-            tr["error"] = True
-            return _unavailable("/api/positions")
-        return out
-
-
 def _r(v: Any, nd: int = 4) -> Any:
     return round(v, nd) if isinstance(v, float) else v
 
@@ -574,12 +545,8 @@ def get_my_holdings() -> str:
         state = _markets_get("/portfolio/state")
         if state is not None:
             return json.dumps(holdings_from_markets(state), indent=2, ensure_ascii=False)
-        tr["fallback"] = True
-        out = _get("/api/portfolio/holdings")
-        if out is None:
-            tr["error"] = True
-            return _unavailable("/api/portfolio/holdings")
-        return out
+        tr["error"] = True
+        return _markets_unavailable("/portfolio/state")
 
 
 @mcp.tool(annotations=READ_ONLY)
@@ -594,24 +561,8 @@ def get_my_transactions(symbol: str = "") -> str:
         state = _markets_get("/portfolio/state")
         if state is not None:
             return json.dumps(transactions_from_markets(state, sym), indent=2, ensure_ascii=False)
-        tr["fallback"] = True
-        params = {"symbol": sym} if sym else None
-        out = _get("/api/portfolio/transactions", params)
-        if out is None:
-            tr["error"] = True
-            return _unavailable("/api/portfolio/transactions")
-        return out
-
-
-@mcp.tool(annotations=READ_ONLY)
-def get_performance() -> str:
-    """Portfolio backtest performance: Sharpe, returns, hit rate, drawdown, and rebalance history."""
-    with _track("get_performance") as tr:
-        out = _get("/api/performance")
-        if out is None:
-            tr["error"] = True
-            return _unavailable("/api/performance")
-        return out
+        tr["error"] = True
+        return _markets_unavailable("/portfolio/state")
 
 
 @mcp.tool(annotations=READ_ONLY)

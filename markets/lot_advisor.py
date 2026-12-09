@@ -189,12 +189,26 @@ def analyze_symbol(
     state: Optional[Dict[str, Any]] = None,
     chart_fn: Optional[Callable[[str, str, Optional[Path]], Dict[str, Any]]] = None,
     catalysts_fn: Optional[Callable[[str], List[Dict[str, Any]]]] = None,
+    market: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Compute empirically calibrated dip-entry guardrails & per-lot swing exit plans for `symbol`."""
+    from . import risk_budget, risk_rules
     sym = symbol.strip().upper()
     if not sym:
         raise ValueError("symbol is required")
     db_path = path or DB_PATH
+    settings = risk_rules.get_settings(db_path)
+    cluster_set = set(settings.get("cluster_symbols") if settings.get("cluster_symbols") is not None else SEMI_MEMORY_CLUSTER)
+    max_cluster_cap = float(settings.get("max_cluster_pct", 70.0))
+    max_symbol_cap = float(settings.get("max_symbol_pct", 30.0))
+
+    if market is None and chart_fn is None:
+        try:
+            market = risk_budget.market_state(db_path)
+        except Exception:  # noqa: BLE001
+            market = None
+    market_panic = bool((market or {}).get("tighten_buys"))
+
     st = state if state is not None else pf.get_state(path=db_path, cached_quotes=True)
     holdings = st.get("holdings") or []
     holding = next((h for h in holdings if h.get("symbol") == sym), None)
@@ -210,7 +224,7 @@ def analyze_symbol(
 
     sym_mv = float(holding.get("market_value") or 0.0)
     symbol_weight_pct = round(sym_mv / total_mv * 100.0, 1) if total_mv > 0 else 0.0
-    semi_mv = sum(float(h.get("market_value") or 0.0) for h in holdings if h.get("symbol") in SEMI_MEMORY_CLUSTER)
+    semi_mv = sum(float(h.get("market_value") or 0.0) for h in holdings if h.get("symbol") in cluster_set)
     semi_cluster_weight_pct = round(semi_mv / total_mv * 100.0, 1) if total_mv > 0 else 0.0
 
     stats = _bar_stats(sym, live_price, db_path, chart_fn=chart_fn)
@@ -240,9 +254,10 @@ def analyze_symbol(
                 "gap_atr": gap_atr,
             }
 
-    # Required spacing escalates from 1.5xATR to 2.0xATR when binary risk, unstabilized plunge, or heavy concentration is present
-    elevated_risk = has_binary_7d or not stats["stabilized"] or semi_cluster_weight_pct >= 75.0 or symbol_weight_pct >= 25.0
-    min_spacing_atr = 2.0 if elevated_risk else 1.5
+    # Required spacing escalates from 1.5xATR to 2.0xATR when binary risk/concentration is present,
+    # and to 3.0xATR during live market panic / semiconductor sector stress (F26 sync).
+    elevated_risk = has_binary_7d or not stats["stabilized"] or semi_cluster_weight_pct >= max_cluster_cap or symbol_weight_pct >= max_symbol_cap
+    min_spacing_atr = 3.0 if market_panic else (2.0 if elevated_risk else 1.5)
     anchor_cost = float(lowest_open["unit_cost"]) if lowest_open else (live_price or 0.0)
     raw_limit = anchor_cost - min_spacing_atr * atr if anchor_cost > 0 else 0.0
     if live_price and live_price > 0 and raw_limit > live_price:
@@ -256,6 +271,13 @@ def analyze_symbol(
     reasons_zh: List[str] = []
     verdict = "green"
 
+    if market_panic:
+        verdict = "red"
+        m_title = ((market or {}).get("title") or {}).get("zh") or (market or {}).get("label_zh") or "市场压力"
+        reasons_zh.append(
+            f"市场恐慌 / 半导体板块踩踏压力中（{m_title}）：买入护栏已自动收紧，暂停常规补仓并将安全挂单间距放宽至 3.0×ATR"
+        )
+
     if lowest_open and spacing_vs_lowest_atr is not None:
         if spacing_vs_lowest_atr < 1.0:
             verdict = "red"
@@ -264,7 +286,8 @@ def analyze_symbol(
                 f"低于 {min_spacing_atr:.1f}×ATR 安全分批间距（建议挂单 ≤ ${suggested_buy_limit:.2f}）"
             )
         elif spacing_vs_lowest_atr < min_spacing_atr:
-            verdict = "amber"
+            if verdict == "green":
+                verdict = "amber"
             reasons_zh.append(
                 f"距最低持仓批次 #{lowest_open['id']} (${lowest_open['unit_cost']:.2f}) 已拉开 {spacing_vs_lowest_atr:.2f}×ATR，"
                 f"但当前风险环境下建议拉宽至 {min_spacing_atr:.1f}×ATR（≤ ${suggested_buy_limit:.2f}）"
@@ -297,12 +320,15 @@ def analyze_symbol(
         ev_titles = "、".join(f"{c['date'][5:]} {c['title'][:18]}" for c in cats_7d[:3])
         reasons_zh.append(f"未来 7 天有 {len(cats_7d)} 个高冲击催化剂（{ev_titles}），事件前宜控制单次加仓比例")
 
-    if sym in SEMI_MEMORY_CLUSTER and semi_cluster_weight_pct >= 75.0:
-        if verdict == "green" and symbol_weight_pct >= 25.0:
+    if sym in cluster_set and semi_cluster_weight_pct >= max_cluster_cap:
+        if verdict == "green" and symbol_weight_pct >= max_symbol_cap * 0.8:
             verdict = "amber"
         reasons_zh.append(
             f"组合集中度提示：半导体/存储板块已占总市值 {semi_cluster_weight_pct:.1f}%（{sym} 单股占 {symbol_weight_pct:.1f}%）"
         )
+
+    if market_panic:
+        verdict = "red"
 
     headline_map = {
         "green": f"🟢 档位与波动率达标：可按 ≤ ${suggested_buy_limit:.2f} 分批挂单" if suggested_buy_limit else "🟢 当前波动率与仓位处于可控区间",
@@ -368,7 +394,7 @@ def analyze_symbol(
         "cash": round(cash, 2),
         "symbol_weight_pct": symbol_weight_pct,
         "semi_cluster_weight_pct": semi_cluster_weight_pct,
-        "is_semi_cluster": sym in SEMI_MEMORY_CLUSTER,
+        "is_semi_cluster": sym in cluster_set,
         "stats": stats,
         "empirical_oos": EMPIRICAL_OOS,
         "catalysts_7d": cats_7d,
@@ -378,6 +404,7 @@ def analyze_symbol(
             "headline_zh": headline_map[verdict],
             "reasons_zh": reasons_zh,
             "min_spacing_atr": min_spacing_atr,
+            "market_panic": market_panic,
             "anchor_lot_id": int(lowest_open["id"]) if lowest_open else None,
             "anchor_cost": round(anchor_cost, 4) if anchor_cost else None,
             "latest_lot_id": int(latest_open["id"]) if latest_open else None,

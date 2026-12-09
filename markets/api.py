@@ -5,12 +5,12 @@ device on the home network (lan_auth), whatever address the server listens on. q
 from the browser.
 """
 
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 
-from . import backup, global_markets, lan_auth, portfolio
+from . import backup, cgt, global_markets, lan_auth, portfolio, revolut_import
 
 LOOPBACK = {"127.0.0.1", "::1", "localhost"}
 
@@ -47,12 +47,21 @@ def portfolio_state(force: str = ""):
 
 
 @router.get("/analysts/{symbol}")
-def analyst_detail(symbol: str):
+def analyst_detail(symbol: str, force: str = ""):
     """Every firm's newest rating and price target on one stock, with the headline that reported it."""
     try:
-        from . import analysts
-        analysts.ensure(symbol)
-        return {"status": "success", **analysts.detail(symbol)}
+        from . import analysts, daily_action
+        refresh_res = None
+        if force == "1":
+            refresh_res = analysts.refresh(symbol, recheck_news=True, bypass_pause=True)
+            if (refresh_res.get("new_changes") or 0) > 0:
+                daily_action.invalidate_cache()
+        else:
+            analysts.ensure(symbol)
+        out = {"status": "success", **analysts.detail(symbol)}
+        if refresh_res is not None:
+            out["refresh"] = refresh_res
+        return out
     except Exception as e:  # noqa: BLE001
         return _error(e, 500)
 
@@ -62,9 +71,8 @@ def portfolio_symbols():
     """Just the tickers held (dust left out) and watched, for quant_data's news collectors: a stock
     bought today gets its own company news from the next 30-minute run."""
     try:
-        from . import advisor
         st = portfolio.get_state(cached_quotes=True)
-        return {"status": "success", "held": [h["symbol"] for h in advisor.followed(st)],
+        return {"status": "success", "held": [h["symbol"] for h in portfolio.followed(st)],
                 "watchlist": [w["symbol"] for w in st.get("watchlist") or []]}
     except Exception as e:  # noqa: BLE001
         return _error(e, 500)
@@ -72,11 +80,46 @@ def portfolio_symbols():
 
 @router.get("/portfolio/daily-action")
 def portfolio_daily_action(force: str = ""):
-    """Today's action per holding through the risk gate (Q.12 / Q.13; a pilot on DAILY_ACTION_SYMBOLS)."""
+    """Today's action per holding through the risk gate (Q.12 / Q.13; covers all followed holdings by default)."""
     from . import daily_action
     try:
         portfolio.init_db()
         return {"status": "success", **daily_action.get(force=bool(force))}
+    except Exception as e:  # noqa: BLE001
+        return _error(e, 500)
+
+
+@router.get("/portfolio/daily-action/scorecard")
+def portfolio_daily_action_scorecard(recent: int = 30):
+    from . import daily_action
+    try:
+        portfolio.init_db()
+        return {"status": "success", **daily_action.scorecard(recent=max(1, min(int(recent), 100)))}
+    except Exception as e:  # noqa: BLE001
+        return _error(e, 500)
+
+
+@router.get("/portfolio/risk-settings")
+def portfolio_risk_settings():
+    from . import risk_rules
+    try:
+        portfolio.init_db()
+        return {"status": "success", "settings": risk_rules.get_settings()}
+    except Exception as e:  # noqa: BLE001
+        return _error(e, 500)
+
+
+@router.post("/portfolio/risk-settings")
+def portfolio_risk_settings_save(payload: Dict[str, Any]):
+    from . import daily_action, risk_rules
+    try:
+        portfolio.init_db()
+        saved = risk_rules.set_settings(payload or {})
+        daily_action.invalidate_cache()
+        backup.schedule_backup()
+        return {"status": "success", "settings": saved}
+    except (ValueError, KeyError) as e:
+        return _error(e, 400)
     except Exception as e:  # noqa: BLE001
         return _error(e, 500)
 
@@ -137,19 +180,6 @@ def portfolio_devils_advocate_run(payload: Dict[str, Any]):
         return _error(e, 500)
 
 
-@router.get("/portfolio/filing-changes")
-def portfolio_filing_changes():
-    """Held and watched stocks whose latest 10-K / 10-Q rewrote its risk factors (Q.17.5), with the words."""
-    from . import filing_changes
-    from . import portfolio as pf
-    try:
-        st = pf.get_state(cached_quotes=True)
-        syms = [h["symbol"] for h in st.get("holdings") or []] + [w["symbol"] for w in st.get("watchlist") or []]
-        return {"status": "success", **filing_changes.for_symbols(syms)}
-    except Exception as e:  # noqa: BLE001
-        return _error(e, 500)
-
-
 @router.get("/portfolio/hint-scores")
 def portfolio_hint_scores(held_only: bool = False):
     """Blocked buys and cases against adding, scored against having bought at that session's close (Q.17.0)."""
@@ -196,11 +226,49 @@ def portfolio_chart(symbol: str = "", range: str = "1d"):  # noqa: A002 - the pa
         return _error(e, 500)
 
 
+@router.get("/portfolio/cgt")
+def portfolio_cgt(year: Optional[int] = None, fetch_fx: str = "1"):
+    try:
+        portfolio.init_db()
+        return {"status": "success", **cgt.cgt_report(year=year, fetch_fx=fetch_fx != "0")}
+    except Exception as e:  # noqa: BLE001
+        return _error(e, 500)
+
+
+@router.get("/portfolio/cgt/export")
+def portfolio_cgt_export(year: Optional[int] = None):
+    try:
+        portfolio.init_db()
+        rep = cgt.cgt_report(year=year, fetch_fx=True)
+        return Response(
+            content=cgt.render_cgt_csv(rep),
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="irish_cgt_{rep["year"]}.csv"'},
+        )
+    except Exception as e:  # noqa: BLE001
+        return _error(e, 500)
+
+
+@router.get("/portfolio/tx/export")
+def portfolio_tx_export():
+    try:
+        portfolio.init_db()
+        st = portfolio.get_state(cached_quotes=True)
+        return Response(
+            content=cgt.render_transactions_csv(st["transactions"]),
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": 'attachment; filename="portfolio_transactions.csv"'},
+        )
+    except Exception as e:  # noqa: BLE001
+        return _error(e, 500)
+
+
 @router.post("/portfolio/{action:path}")
 def portfolio_write(action: str, payload: Dict[str, Any]):
     try:
         portfolio.init_db()
         result: Dict[str, Any] = {}
+        should_backup = True
         if action == "tx/save":
             result["id"] = portfolio.save_transaction(payload.get("data") or {})
         elif action == "tx/delete":
@@ -211,9 +279,30 @@ def portfolio_write(action: str, payload: Dict[str, Any]):
             portfolio.remove_watch(payload.get("symbol", ""))
         elif action == "cash/set":
             result["cash"] = portfolio.set_cash(payload.get("cash"))
+        elif action == "backup/now":
+            ok = backup.backup_now()
+            result["ok"] = ok
+            result["backup"] = backup.last_backup()
+            should_backup = False
+        elif action == "import/revolut/preview":
+            prev = revolut_import.preview_revolut_import(
+                payload.get("csv_text", ""),
+                invert_fx=bool(payload.get("invert_fx", True)),
+            )
+            return {"status": "success", **prev}
+        elif action == "import/revolut/commit":
+            result = revolut_import.commit_revolut_import(
+                payload.get("csv_text", ""),
+                invert_fx=bool(payload.get("invert_fx", True)),
+                sync_cash=bool(payload.get("sync_cash", False)),
+            )
         else:
             return JSONResponse({"status": "error", "message": f"unknown portfolio endpoint {action}"}, status_code=404)
-        backup.schedule_backup()
+        if action in ("tx/save", "tx/delete", "cash/set", "import/revolut/commit"):
+            from . import daily_action
+            daily_action.invalidate_cache()
+        if should_backup:
+            backup.schedule_backup()
         # Cached prices only: a save answers in milliseconds, the page's poll refreshes quotes.
         return {"status": "success", **result, "state": portfolio.get_state(cached_quotes=True)}
     except (ValueError, KeyError) as e:
@@ -258,10 +347,14 @@ def indices_set(body: Dict[str, Any]):
 
 
 @router.get("/briefs")
-def briefs_list(kind: str = "", limit: int = 60):
+def briefs_list(kind: str = "", limit: int = 60, q: str = "", include_legacy: str = "0"):
     from . import briefs
     try:
-        return {"status": "success", "briefs": briefs.list_briefs(kind, limit), **briefs.status()}
+        return {
+            "status": "success",
+            "briefs": briefs.list_briefs(kind, limit, include_legacy=include_legacy == "1", q=q),
+            **briefs.status(),
+        }
     except Exception as e:  # noqa: BLE001
         return _error(e, 500)
 
@@ -286,35 +379,24 @@ def briefs_run(payload: Dict[str, Any]):
         return _error(e, 400)
 
 
-@router.get("/pulse/scorecard")
-def pulse_scorecard():
-    """Earnings pulse: the live champion against its shadow, evening by evening (Q.5 / Q.6)."""
-    from . import pulse
+@router.post("/briefs/{brief_id}/retry")
+def briefs_retry(brief_id: int):
+    """Force-retry an existing failed/stale brief preserving its session date, topic, and context."""
+    from . import briefs
     try:
-        return {"status": "success", **pulse.scorecard()}
-    except Exception as e:  # noqa: BLE001
-        return _error(e, 500)
-
-
-@router.get("/advisor")
-def advisor_state(limit: int = 30):
-    """My Holdings' advisor panel: the reports (urgent ones flagged), the orders still in play, the
-    orders' track record, the cash the advice is sized with."""
-    from . import advisor, briefs
-    try:
-        st = briefs.status()["kinds"]["advisor"]
-        return {"status": "success", "reports": briefs.list_advisor(limit), "orders": advisor.active_orders(),
-                "scorecard": advisor.scorecard(), "cash": portfolio.get_cash(), "running": st["running"],
-                "due_session": st["due_session"], "schedule": "weekdays 13:00 Dublin, plus focused updates on events"}
+        started = briefs.retry_brief(brief_id)
+        return {"status": "success", "started": started, **briefs.status()}
+    except ValueError as e:
+        return _error(e, 400)
     except Exception as e:  # noqa: BLE001
         return _error(e, 500)
 
 
 @router.get("/predictions/scorecard")
-def predictions_scorecard():
+def predictions_scorecard(recent: int = 100, include_legacy: str = "0"):
     from . import predictions
     try:
-        return {"status": "success", **predictions.scorecard()}
+        return {"status": "success", **predictions.scorecard(recent=recent, include_legacy=include_legacy == "1")}
     except Exception as e:  # noqa: BLE001
         return _error(e, 500)
 
@@ -443,7 +525,7 @@ def catalysts_feed(scope: str = "all", days: int = 30, symbols: str = "", bellwe
             include_bellwethers=bellwethers != "0",
             force=force == "1",
         )
-        return {"status": "success", **feed, "recent_queries": catalysts.list_queries(12)}
+        return {"status": "success", **feed}
     except ValueError as e:
         return _error(e, 400)
     except Exception as e:  # noqa: BLE001
@@ -464,36 +546,38 @@ def catalysts_collect(payload: Dict[str, Any]):
         return _error(e, 500)
 
 
-@router.post("/catalysts/query")
-def catalysts_query(payload: Dict[str, Any]):
-    """Interactive AI query over the 3-layer catalyst store + live web search."""
+@router.post("/catalysts/dismiss")
+def catalysts_dismiss(payload: Dict[str, Any]):
+    """Hide a noisy or already-digested catalyst event from timeline and guardrails."""
     from . import catalysts
     try:
-        raw_syms = payload.get("symbols")
-        sym_list = [str(s).strip().upper() for s in raw_syms if str(s).strip()] if isinstance(raw_syms, list) else None
-        res = catalysts.query_catalysts(
-            question=str(payload.get("question") or ""),
-            scope=str(payload.get("scope") or "all"),
-            days=int(payload.get("days") or 30),
-            symbols=sym_list,
-            mode=str(payload.get("mode") or "fast"),
-            lang=str(payload.get("lang") or "zh"),
-        )
-        return {"status": "success", "result": res, "recent_queries": catalysts.list_queries(12)}
+        return {
+            "status": "success",
+            **catalysts.dismiss_catalyst(
+                event_id=str(payload.get("event_id") or ""),
+                event_sig=str(payload.get("event_sig") or ""),
+                title=str(payload.get("title") or ""),
+            ),
+        }
     except ValueError as e:
         return _error(e, 400)
     except Exception as e:  # noqa: BLE001
         return _error(e, 500)
 
 
-@router.post("/catalysts/history/delete")
-def catalysts_history_delete(payload: Dict[str, Any]):
+@router.post("/catalysts/undismiss")
+def catalysts_undismiss(payload: Dict[str, Any]):
+    """Restore one or all previously dismissed catalyst events."""
     from . import catalysts
     try:
-        qid = int(payload["id"]) if payload.get("id") is not None else None
-        catalysts.delete_query(qid=qid, clear_all=bool(payload.get("clear_all")))
-        return {"status": "success", "recent_queries": catalysts.list_queries(12)}
-    except (ValueError, TypeError) as e:
+        return {
+            "status": "success",
+            **catalysts.undismiss_catalyst(
+                event_id=str(payload.get("event_id") or ""),
+                clear_all=bool(payload.get("clear_all")),
+            ),
+        }
+    except ValueError as e:
         return _error(e, 400)
     except Exception as e:  # noqa: BLE001
         return _error(e, 500)

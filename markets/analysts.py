@@ -39,6 +39,17 @@ RECENT_DAYS = 7                  # a change this recent is flagged on the row
 STALE_DAYS = 365                 # a firm whose newest change is older is shown greyed, after the others
 NEWS_MAX_AGE_DAYS = 730          # headlines are looked up for changes up to two years old
 NEWS_RETRY_DAYS = 4              # a change this recent with no headline yet is looked up again
+NEWS_WINDOW_BEFORE_DAYS = 2      # days before graded_at to look for the headline
+NEWS_WINDOW_AFTER_DAYS = 10      # days after graded_at (some articles publish a few days later)
+PT_NOISE_PCT = 2.0               # smaller PT tweaks under main/reit count as noise in 30d counts
+SEVERE_PT_CUT_PCT = 10.0         # PT cut/raise threshold highlighted as a high-priority move
+
+TIER1_FIRMS = {
+    "goldmansachs", "morganstanley", "jpmorgan", "bankofamerica", "bofasecurities",
+    "citigroup", "barclays", "ubs", "bernstein", "bernsteinresearch",
+    "wellsfargo", "jefferies", "evercoreisigroup", "evercoreisi",
+    "deutschebank", "rbccapital", "hsbc", "macquarie",
+}
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS analyst_actions (
@@ -48,6 +59,12 @@ CREATE TABLE IF NOT EXISTS analyst_actions (
     PRIMARY KEY (symbol, firm, graded_at));
 CREATE TABLE IF NOT EXISTS analyst_summary (
     symbol TEXT PRIMARY KEY, data TEXT, fetched_at REAL, error TEXT, error_at REAL);
+CREATE TABLE IF NOT EXISTS analyst_summary_history (
+    symbol TEXT NOT NULL, day TEXT NOT NULL,
+    target_mean REAL, target_median REAL,
+    buy INTEGER, hold INTEGER, sell INTEGER, analysts INTEGER,
+    fetched_at REAL NOT NULL,
+    PRIMARY KEY (symbol, day));
 """
 
 _lock = threading.Lock()                 # one pass (or one first-look fetch) at a time
@@ -84,14 +101,33 @@ def bucket(grade: Optional[str]) -> Optional[str]:
     return None
 
 
+def is_tier1(firm: Optional[str]) -> bool:
+    """Whether the firm is a Tier-1 / bulge-bracket or top semiconductor research house."""
+    return firm_key(firm or "") in TIER1_FIRMS
+
+
+def pt_change_pct(row: Dict[str, Any]) -> Optional[float]:
+    """Percentage target change when both current and prior targets are positive."""
+    cur, prior = row.get("pt_current"), row.get("pt_prior")
+    if cur and prior and cur > 0 and prior > 0:
+        return round((float(cur) - float(prior)) / float(prior) * 100.0, 1)
+    return None
+
+
 def direction(row: Dict[str, Any]) -> int:
-    """+1 an upgrade or a raised target, -1 a downgrade or a cut target, 0 otherwise (the rating decides
-    when the two disagree)."""
+    """+1 an upgrade, bullish initiation, or raised target; -1 a downgrade, bearish initiation, or cut target; 0 otherwise."""
     a = (row.get("action") or "").lower()
     if a == "up":
         return 1
     if a == "down":
         return -1
+    if a == "init":
+        b = bucket(row.get("to_grade"))
+        if b == "Buy":
+            return 1
+        if b == "Sell":
+            return -1
+        return 0
     cur, prior = row.get("pt_current"), row.get("pt_prior")
     if cur and prior:
         return 1 if cur > prior else -1 if cur < prior else 0
@@ -129,6 +165,67 @@ def describe(row: Dict[str, Any]) -> str:
             parts.append(f"kept target {_usd(cur)}")
     text = "; ".join(parts)
     return text[:1].upper() + text[1:] if text else ""
+
+
+def describe_zh(row: Dict[str, Any]) -> str:
+    """Concise Chinese summary of one rating/target action."""
+    a, to, frm = (row.get("action") or "").lower(), row.get("to_grade") or "", row.get("from_grade") or ""
+    parts = []
+    if a == "up":
+        parts.append(f"上调至 {to}" + (f"（原 {frm}）" if frm and frm != to else ""))
+    elif a == "down":
+        parts.append(f"下调至 {to}" + (f"（原 {frm}）" if frm and frm != to else ""))
+    elif a == "init":
+        parts.append(f"首次覆盖 {to}" if to else "首次覆盖")
+    elif a == "reit":
+        parts.append(f"重申 {to}" if to else "重申评级")
+    elif to:
+        parts.append(f"维持 {to}")
+    cur, prior = row.get("pt_current"), row.get("pt_prior")
+    pct_val = pt_change_pct(row)
+    pct_s = f"（{pct_val:+.1f}%）" if pct_val is not None and pct_val != 0 else ""
+    pa = (row.get("pt_action") or "").lower()
+    if cur:
+        if prior and cur != prior:
+            parts.append(f"目标价 {_usd(prior)} → {_usd(cur)}{pct_s}")
+        elif pa == "announces" or not prior:
+            parts.append(f"目标价 {_usd(cur)}")
+        else:
+            parts.append(f"目标价维持 {_usd(cur)}")
+    return "；".join(parts)
+
+
+def _alert_priority(row: Dict[str, Any]) -> int:
+    """Rank recent changes so major-bank downgrades and deep PT cuts are never masked by neutral noise."""
+    a = (row.get("action") or "").lower()
+    t1 = is_tier1(row.get("firm"))
+    pct_val = pt_change_pct(row)
+    if a == "down":
+        return 100 if t1 else 85
+    if a == "init" and bucket(row.get("to_grade")) == "Sell":
+        return 82 if t1 else 68
+    if pct_val is not None and pct_val <= -SEVERE_PT_CUT_PCT:
+        return 80 if t1 else 65
+    if a == "up":
+        return 70 if t1 else 52
+    if pct_val is not None and pct_val >= SEVERE_PT_CUT_PCT:
+        return 60 if t1 else 48
+    if direction(row) != 0:
+        return 55 if t1 else 30
+    return 10
+
+
+def _change_payload(row: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "firm": row["firm"],
+        "graded_at": row["graded_at"],
+        "direction": direction(row),
+        "action": row.get("action"),
+        "tier1": is_tier1(row.get("firm")),
+        "pt_change_pct": pt_change_pct(row),
+        "text": describe(row),
+        "text_zh": describe_zh(row),
+    }
 
 
 def firm_key(firm: str) -> str:
@@ -204,6 +301,17 @@ def store(symbol: str, data: Dict[str, Any], path: Optional[Path] = None) -> int
         conn.execute("INSERT INTO analyst_summary(symbol, data, fetched_at, error, error_at) VALUES (?, ?, ?, NULL, NULL) "
                      "ON CONFLICT(symbol) DO UPDATE SET data = excluded.data, fetched_at = excluded.fetched_at, "
                      "error = NULL, error_at = NULL", (symbol, json.dumps(data["summary"]), now))
+        s_data = data.get("summary") or {}
+        if s_data.get("target_mean") is not None or s_data.get("analysts") is not None:
+            day = datetime.utcnow().strftime("%Y-%m-%d")
+            conn.execute(
+                "INSERT INTO analyst_summary_history(symbol, day, target_mean, target_median, buy, hold, sell, analysts, fetched_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(symbol, day) DO UPDATE SET target_mean = excluded.target_mean, target_median = excluded.target_median, "
+                "buy = excluded.buy, hold = excluded.hold, sell = excluded.sell, analysts = excluded.analysts, fetched_at = excluded.fetched_at",
+                (symbol, day, s_data.get("target_mean"), s_data.get("target_median"),
+                 s_data.get("buy"), s_data.get("hold"), s_data.get("sell"), s_data.get("analysts"), now),
+            )
         after = conn.execute("SELECT COUNT(*) FROM analyst_actions WHERE symbol = ?", (symbol,)).fetchone()[0]
         conn.execute("COMMIT")
         return after - before
@@ -234,12 +342,53 @@ def _store_error(symbol: str, message: str, path: Optional[Path] = None) -> None
 
 _RATING_WORDS = re.compile(
     r"target|upgrade|downgrade|rating|initiat|reiterat|coverage|overweight|underweight|outperform|underperform|"
-    r"equal.weight|neutral|\bbuy\b|\bsell\b|\bhold\b|\bPT\b", re.I)
+    r"equal.weight|neutral|\bbuy\b|\bsell\b|\bhold\b|\bPT\b|bullish|bearish|maintains?|raises?|cuts?|lowers?|trims?",
+    re.I,
+)
 _ALIASES = {
-    "jpmorgan": ["jp morgan", "jpmorgan", "j p morgan"], "bankofamerica": ["bank of america", "bofa"],
-    "bofasecurities": ["bank of america", "bofa"], "goldmansachs": ["goldman"], "citigroup": ["citi", "citigroup"],
-    "evercoreisigroup": ["evercore"], "rbccapital": ["rbc"], "bmocapital": ["bmo"], "tdcowen": ["td cowen", "cowen"],
-    "keybanc": ["keybanc"], "wellsfargo": ["wells fargo"], "deutschebank": ["deutsche bank"],
+    "jpmorgan": ["jp morgan", "jpmorgan", "j p morgan"],
+    "bankofamerica": ["bank of america", "bofa"],
+    "bofasecurities": ["bank of america", "bofa"],
+    "goldmansachs": ["goldman", "goldman sachs"],
+    "citigroup": ["citi", "citigroup"],
+    "evercoreisigroup": ["evercore", "evercore isi"],
+    "evercoreisi": ["evercore", "evercore isi"],
+    "rbccapital": ["rbc", "rbc capital"],
+    "bmocapital": ["bmo", "bmo capital"],
+    "tdcowen": ["td cowen", "cowen"],
+    "keybanc": ["keybanc"],
+    "wellsfargo": ["wells fargo"],
+    "deutschebank": ["deutsche bank"],
+    "morganstanley": ["morgan stanley"],
+    "bernstein": ["bernstein"],
+    "bernsteinresearch": ["bernstein"],
+    "barclays": ["barclays"],
+    "ubs": ["ubs"],
+    "jefferies": ["jefferies"],
+    "needham": ["needham"],
+    "stifel": ["stifel"],
+    "susquehanna": ["susquehanna"],
+    "mizuho": ["mizuho"],
+    "cantorfitzgerald": ["cantor fitzgerald", "cantor"],
+    "rosenblatt": ["rosenblatt"],
+    "pipersandler": ["piper sandler"],
+    "wedbush": ["wedbush"],
+    "wolferesearch": ["wolfe research", "wolfe"],
+    "raymondjames": ["raymond james"],
+    "hsbc": ["hsbc"],
+    "macquarie": ["macquarie"],
+    "daiwa": ["daiwa"],
+    "baird": ["baird"],
+    "argusresearch": ["argus"],
+    "dadavidson": ["da davidson", "d a davidson"],
+    "canaccordgenuity": ["canaccord", "canaccord genuity"],
+    "freedombroker": ["freedom broker", "freedom capital"],
+    "freedomcapitalmarkets": ["freedom capital", "freedom broker"],
+    "seaportglobal": ["seaport", "seaport global"],
+    "truistsecurities": ["truist"],
+    "oppenheimer": ["oppenheimer"],
+    "loopcapital": ["loop capital"],
+    "newstreetresearch": ["new street"],
 }
 _GENERIC = r"\b(capital|markets?|securities|research|group|partners|financial|advisors|equities|equity|llc|inc|co|& co)\b"
 
@@ -256,38 +405,48 @@ def _firm_pattern(firm: str) -> Optional[re.Pattern]:
 
 
 def _normal_title(t: str) -> str:
-    return " ".join(re.sub(r"[.’']", "", t or "").replace("&", " & ").split())
+    s = re.sub(r"[’']s\b", "", t or "")
+    s = re.sub(r"[.’']", "", s)
+    return " ".join(s.replace("&", " & ").split())
 
 
-def _news_for(symbol: str, firm: str, graded_at: str) -> Optional[Dict[str, Any]]:
-    """The headline in quant_data's news that reports this firm's change, from a day before to four days after."""
+def _pt_in_title(title: str, pt_current: Optional[float]) -> bool:
+    if not pt_current or pt_current <= 0:
+        return False
+    if pt_current >= 100 and abs(pt_current - round(pt_current)) < 1e-4:
+        tokens = [f"${int(round(pt_current))}", f"${int(round(pt_current)):,}"]
+    else:
+        tokens = [f"${pt_current:.2f}", f"${pt_current:g}"]
+    return any(tok in title for tok in tokens)
+
+
+def _match_news_from_docs(
+    firm: str, graded_at: str, docs: List[Dict[str, Any]], pt_current: Optional[float] = None
+) -> Optional[Dict[str, Any]]:
+    """Pick the best matching headline for (firm, graded_at) from pre-fetched news docs."""
     pat = _firm_pattern(firm)
-    if pat is None:
+    if pat is None or not docs:
         return None
-    from bson import ObjectId
-    from .advisor import _db
-    db = _db()
     d = datetime.fromisoformat(graded_at)
-    lo, hi = (d - timedelta(days=1)).strftime("%Y%m%d"), (d + timedelta(days=4)).strftime("%Y%m%d")
-    proj = {"_id": 0, "title": 1, "url": 1, "date": 1, "source": 1}
-    # the matched store has a (symbol, date) index; the raw one is read by insertion time for the last days,
-    # which holds what the nightly match has not reached yet
-    docs = list(db.news_articles_company_matched_v2.find({"symbol": symbol, "date": {"$gte": lo, "$lt": hi}}, proj).limit(800))
-    if datetime.utcnow() - d < timedelta(days=NEWS_RETRY_DAYS + 1):
-        since = ObjectId.from_datetime(d - timedelta(days=1))
-        docs += list(db.news_articles.find({"_id": {"$gte": since}, "symbol": symbol}, proj).limit(3000))
-    best, best_gap = None, None
+    lo_date = (d - timedelta(days=NEWS_WINDOW_BEFORE_DAYS)).date()
+    hi_date = (d + timedelta(days=NEWS_WINDOW_AFTER_DAYS)).date()
+    best, best_score = None, None
     for doc in docs:
-        title = _normal_title(doc.get("title") or "")
+        raw_title = doc.get("title") or ""
+        title = _normal_title(raw_title)
         if not (pat.search(title) and _RATING_WORDS.search(title)):
             continue
         try:
             when = datetime.strptime(str(doc.get("date") or "")[:8], "%Y%m%d")
         except ValueError:
             continue
-        gap = abs((when.date() - d.date()).days)
-        if best_gap is None or gap < best_gap:
-            best, best_gap = doc, gap
+        wdate = when.date()
+        if wdate < lo_date or wdate > hi_date:
+            continue
+        gap = abs((wdate - d.date()).days)
+        score = (0 if _pt_in_title(raw_title, pt_current) else 1, gap)
+        if best_score is None or score < best_score:
+            best, best_score = doc, score
     if not best:
         return None
     src = best.get("source") or {}
@@ -295,35 +454,77 @@ def _news_for(symbol: str, firm: str, graded_at: str) -> Optional[Dict[str, Any]
     return {"title": best.get("title"), "url": best.get("url"), "date": str(best.get("date") or "")[:8], "source": source}
 
 
-def attach_news(symbol: str, path: Optional[Path] = None, limit: int = 80) -> int:
-    """Look up headlines for each firm's newest change that has none yet; returns how many were found."""
+def _news_for(symbol: str, firm: str, graded_at: str, pt_current: Optional[float] = None) -> Optional[Dict[str, Any]]:
+    """The headline in quant_data's news that reports this firm's change."""
+    if _firm_pattern(firm) is None:
+        return None
+    from bson import ObjectId
+    from .news_store import get_db as _db
+    db = _db()
+    d = datetime.fromisoformat(graded_at)
+    lo = (d - timedelta(days=NEWS_WINDOW_BEFORE_DAYS)).strftime("%Y%m%d")
+    hi = (d + timedelta(days=NEWS_WINDOW_AFTER_DAYS + 1)).strftime("%Y%m%d")
+    proj = {"_id": 0, "title": 1, "url": 1, "date": 1, "source": 1}
+    docs = list(db.news_articles_company_matched_v2.find({"symbol": symbol, "date": {"$gte": lo, "$lt": hi}}, proj).limit(1200))
+    if datetime.utcnow() - d < timedelta(days=NEWS_RETRY_DAYS + 2):
+        since = ObjectId.from_datetime(d - timedelta(days=NEWS_WINDOW_BEFORE_DAYS))
+        docs += list(db.news_articles.find({"_id": {"$gte": since}, "symbol": symbol}, proj).limit(3000))
+    return _match_news_from_docs(firm, graded_at, docs, pt_current=pt_current)
+
+
+def attach_news(symbol: str, path: Optional[Path] = None, limit: int = 80, recheck: bool = False) -> int:
+    """Look up headlines for each firm's newest change that has none yet (batched per symbol)."""
+    symbol = symbol.upper()
     rows = latest_by_firm(symbol, path)
     now = time.time()
-    found = 0
+    now_dt = datetime.utcnow()
     todo = []
     for r in rows[:limit]:
-        age = (datetime.utcnow() - datetime.fromisoformat(r["graded_at"])).days
+        age = (now_dt - datetime.fromisoformat(r["graded_at"])).days
         if r["news"] or age > NEWS_MAX_AGE_DAYS:
             continue
-        if r["news_checked_at"] and age > NEWS_RETRY_DAYS:
+        if not recheck and r["news_checked_at"] and age > NEWS_RETRY_DAYS:
             continue
         todo.append(r)
     if not todo:
         return 0
+    try:
+        from bson import ObjectId
+        from .news_store import get_db as _db
+        db = _db()
+        dates = [datetime.fromisoformat(r["graded_at"]) for r in todo]
+        min_d, max_d = min(dates), max(dates)
+        lo = (min_d - timedelta(days=NEWS_WINDOW_BEFORE_DAYS)).strftime("%Y%m%d")
+        hi = (max_d + timedelta(days=NEWS_WINDOW_AFTER_DAYS + 1)).strftime("%Y%m%d")
+        proj = {"_id": 0, "title": 1, "url": 1, "date": 1, "source": 1}
+        docs = list(db.news_articles_company_matched_v2.find(
+            {"symbol": symbol, "date": {"$gte": lo, "$lt": hi}}, proj
+        ).limit(4000))
+        if (now_dt - max_d) < timedelta(days=NEWS_RETRY_DAYS + 2):
+            recent_since = max(min_d, now_dt - timedelta(days=NEWS_RETRY_DAYS + 3)) - timedelta(days=NEWS_WINDOW_BEFORE_DAYS)
+            docs += list(db.news_articles.find(
+                {"_id": {"$gte": ObjectId.from_datetime(recent_since)}, "symbol": symbol}, proj
+            ).limit(3000))
+    except Exception as e:  # noqa: BLE001 - the news store is optional for this page
+        print(f"[analysts] news lookup failed for {symbol}: {type(e).__name__}: {e}")
+        return 0
+    found = 0
     updates = []
     for r in todo:
-        try:
-            n = _news_for(symbol, r["firm"], r["graded_at"])
-        except Exception as e:  # noqa: BLE001 - the news store is optional for this page
-            print(f"[analysts] news lookup failed for {symbol}: {type(e).__name__}: {e}")
-            return found
+        n = _match_news_from_docs(r["firm"], r["graded_at"], docs, pt_current=r.get("pt_current"))
         found += n is not None
         updates.append((json.dumps(n) if n else None, now, symbol, r["firm"], r["graded_at"]))
-    conn = _conn(path)
+    conn = _conn(path, immediate=True)
     try:
-        conn.executemany("UPDATE analyst_actions SET news = ?, news_checked_at = ? WHERE symbol = ? AND firm = ? AND graded_at = ?",
-                         updates)
-        conn.commit()
+        conn.executemany(
+            "UPDATE analyst_actions SET news = ?, news_checked_at = ? WHERE symbol = ? AND firm = ? AND graded_at = ?",
+            updates,
+        )
+        conn.execute("COMMIT")
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
     finally:
         conn.close()
     return found
@@ -355,54 +556,233 @@ def latest_by_firm(symbol: str, path: Optional[Path] = None) -> List[Dict[str, A
 
 
 def detail(symbol: str, path: Optional[Path] = None) -> Dict[str, Any]:
-    """Everything the expanded row shows: the consensus and one line per firm (current coverage first)."""
+    """Everything the expanded row shows: consensus, per-firm newest view, and prior trajectory."""
     symbol = symbol.upper()
+    conn = _conn(path)
+    try:
+        rows = [_row(r) for r in conn.execute(
+            "SELECT * FROM analyst_actions WHERE symbol = ? ORDER BY graded_at DESC", (symbol,)
+        ).fetchall()]
+    finally:
+        conn.close()
+    grouped: Dict[str, List[Dict[str, Any]]] = {}
+    for r in rows:
+        grouped.setdefault(firm_key(r["firm"]), []).append(r)
     now = datetime.utcnow()
     firms = []
-    for r in latest_by_firm(symbol, path):
-        age = (now - datetime.fromisoformat(r["graded_at"])).days
+    for grp in grouped.values():
+        r = grp[0]
+        age = max(0, (now - datetime.fromisoformat(r["graded_at"])).days)
+        history = [
+            {
+                "graded_at": h["graded_at"],
+                "action": h["action"],
+                "rating": h["to_grade"],
+                "from_rating": h["from_grade"],
+                "target": h["pt_current"],
+                "prior_target": h["pt_prior"],
+                "pt_change_pct": pt_change_pct(h),
+                "direction": direction(h),
+                "text": describe(h),
+                "text_zh": describe_zh(h),
+            }
+            for h in grp[1:6]
+        ]
         firms.append({
             "firm": r["firm"], "graded_at": r["graded_at"], "age_days": age, "stale": age > STALE_DAYS,
+            "tier1": is_tier1(r["firm"]),
             "rating": r["to_grade"], "rating_bucket": bucket(r["to_grade"]), "from_rating": r["from_grade"],
             "action": r["action"], "target": r["pt_current"], "prior_target": r["pt_prior"],
-            "direction": direction(r), "text": describe(r), "news": r["news"],
+            "pt_change_pct": pt_change_pct(r),
+            "direction": direction(r), "text": describe(r), "text_zh": describe_zh(r), "news": r["news"],
+            "history_count": max(0, len(grp) - 1), "history": history,
         })
     firms.sort(key=lambda f: (f["stale"], f["age_days"]))
     s = summaries([symbol], path).get(symbol) or {}
     return {"symbol": symbol, "summary": s, "firms": firms}
 
 
+def _dedup_recent_firms(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Keep only each firm's newest action in an already DESC-sorted list."""
+    seen, out = set(), []
+    for r in rows:
+        k = firm_key(r["firm"])
+        if k in seen:
+            continue
+        seen.add(k)
+        out.append(r)
+    return out
+
+
+def _effective_dir_30d(row: Dict[str, Any]) -> int:
+    """Direction for 30d counts: filter out <PT_NOISE_PCT tweaks when rating didn't change."""
+    a = (row.get("action") or "").lower()
+    if a in ("up", "down", "init"):
+        return direction(row)
+    pct_val = pt_change_pct(row)
+    if pct_val is not None and abs(pct_val) < PT_NOISE_PCT:
+        return 0
+    return direction(row)
+
+
+def _compute_drift(snaps: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    if len(snaps) < 2:
+        return None
+    first, last = snaps[0], snaps[-1]
+    t0, t1 = first.get("target_mean"), last.get("target_mean")
+    target_chg = round((t1 - t0) / t0 * 100.0, 1) if t0 and t1 and t0 > 0 else None
+    b0_n, b1_n = (first.get("analysts") or 0), (last.get("analysts") or 0)
+    b0 = (first.get("buy") or 0) / b0_n * 100.0 if b0_n > 0 else None
+    b1 = (last.get("buy") or 0) / b1_n * 100.0 if b1_n > 0 else None
+    buy_chg = round(b1 - b0, 1) if b0 is not None and b1 is not None else None
+    return {"target_mean_chg_pct": target_chg, "buy_pct_chg": buy_chg, "since_day": first["day"], "snapshots": len(snaps)}
+
+
 def summaries(symbols: List[str], path: Optional[Path] = None) -> Dict[str, Dict[str, Any]]:
-    """The column on the holdings and watchlist rows: consensus, counts, and the newest change if recent."""
+    """The column on the holdings and watchlist rows: consensus, deduplicated 30d counts, drift, and 7d top alerts."""
     if not symbols:
         return {}
     conn = _conn(path)
     try:
         qs = ",".join("?" * len(symbols))
         summ = {r["symbol"]: dict(r) for r in conn.execute(f"SELECT * FROM analyst_summary WHERE symbol IN ({qs})", symbols)}
-        since = (datetime.utcnow() - timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%S")
+        now = datetime.utcnow()
+        since = (now - timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%S")
+        hist_since = (now - timedelta(days=35)).strftime("%Y-%m-%d")
         recent: Dict[str, List[Dict[str, Any]]] = {}
-        for r in conn.execute(f"SELECT * FROM analyst_actions WHERE symbol IN ({qs}) AND graded_at >= ? ORDER BY graded_at DESC",
-                              [*symbols, since]):
+        for r in conn.execute(
+            f"SELECT * FROM analyst_actions WHERE symbol IN ({qs}) AND graded_at >= ? ORDER BY graded_at DESC",
+            [*symbols, since],
+        ):
             recent.setdefault(r["symbol"], []).append(dict(r))
+        snaps: Dict[str, List[Dict[str, Any]]] = {}
+        for r in conn.execute(
+            f"SELECT * FROM analyst_summary_history WHERE symbol IN ({qs}) AND day >= ? ORDER BY day ASC",
+            [*symbols, hist_since],
+        ):
+            snaps.setdefault(r["symbol"], []).append(dict(r))
     finally:
         conn.close()
     out = {}
-    now = datetime.utcnow()
+    cutoff_7d = now - timedelta(days=RECENT_DAYS)
     for s in symbols:
         row = summ.get(s)
         if not row:
             continue
         d = json.loads(row["data"]) if row.get("data") else {}
         rs = recent.get(s, [])
-        dirs = [direction(r) for r in rs]
+        rs_dedup = _dedup_recent_firms(rs)
+        dirs = [_effective_dir_30d(r) for r in rs_dedup]
+        upgrades_30d = sum(1 for r in rs_dedup if (r.get("action") or "").lower() == "up")
+        downgrades_30d = sum(1 for r in rs_dedup if (r.get("action") or "").lower() == "down")
+        pt_chgs = [p for p in (pt_change_pct(r) for r in rs_dedup) if p is not None]
+        pt_up_30d = sum(1 for p in pt_chgs if p >= PT_NOISE_PCT)
+        pt_down_30d = sum(1 for p in pt_chgs if p <= -PT_NOISE_PCT)
+        pt_avg_chg_30d = round(sum(pt_chgs) / len(pt_chgs), 1) if pt_chgs else None
+
+        r7_raw = [r for r in rs if datetime.fromisoformat(r["graded_at"]) >= cutoff_7d]
+        r7 = _dedup_recent_firms(r7_raw)
+        r7_ranked = sorted(r7, key=lambda r: (_alert_priority(r), r["graded_at"]), reverse=True)
+        recent_7d = [_change_payload(r) for r in r7_ranked[:5]]
         newest = rs[0] if rs else None
-        latest = None
-        if newest and (now - datetime.fromisoformat(newest["graded_at"])).days < RECENT_DAYS:
-            latest = {"firm": newest["firm"], "graded_at": newest["graded_at"], "direction": direction(newest),
-                      "text": describe(newest)}
-        out[s] = {**d, "fetched_at": row.get("fetched_at"), "error": row.get("error"), "error_at": row.get("error_at"),
-                  "up_30d": dirs.count(1), "down_30d": dirs.count(-1), "latest": latest}
+        latest = _change_payload(newest) if newest and datetime.fromisoformat(newest["graded_at"]) >= cutoff_7d else None
+        top_alert = recent_7d[0] if recent_7d else None
+        tier1_down_7d = sum(
+            1 for r in r7
+            if is_tier1(r.get("firm")) and (
+                (r.get("action") or "").lower() == "down"
+                or ((r.get("action") or "").lower() == "init" and bucket(r.get("to_grade")) == "Sell")
+                or (pt_change_pct(r) or 0.0) <= -SEVERE_PT_CUT_PCT
+            )
+        )
+        out[s] = {
+            **d,
+            "fetched_at": row.get("fetched_at"), "error": row.get("error"), "error_at": row.get("error_at"),
+            "up_30d": dirs.count(1), "down_30d": dirs.count(-1),
+            "upgrades_30d": upgrades_30d, "downgrades_30d": downgrades_30d,
+            "pt_up_30d": pt_up_30d, "pt_down_30d": pt_down_30d,
+            "pt_avg_chg_30d": pt_avg_chg_30d,
+            "tier1_down_7d": tier1_down_7d,
+            "drift_30d": _compute_drift(snaps.get(s, [])),
+            "latest": latest,
+            "top_alert": top_alert,
+            "recent_7d": recent_7d,
+        }
+    return out
+
+
+def recent_alerts(symbols: List[str], path: Optional[Path] = None, days: int = RECENT_DAYS) -> Dict[str, Dict[str, Any]]:
+    """Notable bearish/downgrade actions in the last `days` days for daily_action risk notes."""
+    if not symbols:
+        return {}
+    conn = _conn(path)
+    try:
+        qs = ",".join("?" * len(symbols))
+        since = (datetime.utcnow() - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%S")
+        by_sym: Dict[str, List[Dict[str, Any]]] = {}
+        for r in conn.execute(
+            f"SELECT * FROM analyst_actions WHERE symbol IN ({qs}) AND graded_at >= ? ORDER BY graded_at DESC",
+            [*symbols, since],
+        ):
+            by_sym.setdefault(r["symbol"], []).append(dict(r))
+    finally:
+        conn.close()
+
+    out: Dict[str, Dict[str, Any]] = {}
+    for sym, rows in by_sym.items():
+        firms = _dedup_recent_firms(rows)
+        t1_downs, t1_cuts, other_downs, all_cuts = [], [], [], []
+        for r in firms:
+            a = (r.get("action") or "").lower()
+            is_down = a == "down" or (a == "init" and bucket(r.get("to_grade")) == "Sell")
+            pct_val = pt_change_pct(r)
+            is_cut = pct_val is not None and pct_val <= -SEVERE_PT_CUT_PCT
+            t1 = is_tier1(r.get("firm"))
+            item = _change_payload(r)
+            if is_down:
+                (t1_downs if t1 else other_downs).append(item)
+            elif is_cut and t1:
+                t1_cuts.append(item)
+            if is_cut:
+                all_cuts.append(item)
+
+        if not (t1_downs or t1_cuts or other_downs or len(all_cuts) >= 2):
+            continue
+
+        # Sort highlighted items by priority (Tier-1 downgrades > other downgrades > Tier-1 deep PT cuts > other cuts)
+        seen_firms, highlighted = set(), []
+        for lst in (t1_downs, other_downs, t1_cuts, all_cuts):
+            for it in lst:
+                fk = firm_key(it["firm"])
+                if fk not in seen_firms:
+                    seen_firms.add(fk)
+                    highlighted.append(it)
+
+        top3 = highlighted[:3]
+        more_n = max(0, len(highlighted) - len(top3))
+        en_parts = [
+            f"{'[T1] ' if it['tier1'] else ''}{it['firm']} ({it['graded_at'][5:10]}): {it['text']}"
+            + (f" ({it['pt_change_pct']:+.1f}%)" if it["pt_change_pct"] is not None and not it["text"].endswith("%)") else "")
+            for it in top3
+        ]
+        zh_parts = [
+            f"{'[大行]' if it['tier1'] else ''}{it['firm']}（{it['graded_at'][5:10]}）{it['text_zh']}"
+            for it in top3
+        ]
+        summary_en = "; ".join(en_parts) + (f" (+{more_n} more)" if more_n else "")
+        summary_zh = "；".join(zh_parts) + (f"（另有 {more_n} 家）" if more_n else "")
+        caution_buy = bool(t1_downs) or len(t1_cuts) >= 2 or len(all_cuts) >= 3
+        out[sym] = {
+            "days": days,
+            "caution_buy": caution_buy,
+            "tier1_downgrades": t1_downs,
+            "tier1_pt_cuts": t1_cuts,
+            "other_downgrades": other_downs,
+            "severe_pt_cuts": all_cuts,
+            "highlighted": highlighted,
+            "summary_en": summary_en,
+            "summary_zh": summary_zh,
+        }
     return out
 
 
@@ -433,10 +813,10 @@ def followed_symbols(path: Optional[Path] = None) -> List[str]:
     return held + [w for w in watch if w not in held]
 
 
-def refresh(symbol: str, path: Optional[Path] = None) -> Dict[str, Any]:
+def refresh(symbol: str, path: Optional[Path] = None, *, recheck_news: bool = False, bypass_pause: bool = False) -> Dict[str, Any]:
     """Fetch one stock now and attach headlines; the outcome as a dict (never raises)."""
     symbol = symbol.upper()
-    if time.time() < _paused_until["t"]:
+    if not bypass_pause and time.time() < _paused_until["t"]:
         return {"symbol": symbol, "status": "paused"}
     try:
         new = store(symbol, fetch(symbol), path)
@@ -447,7 +827,7 @@ def refresh(symbol: str, path: Optional[Path] = None) -> Dict[str, Any]:
     except Exception as e:  # noqa: BLE001 - one stock failing must not stop the pass
         _store_error(symbol, f"{type(e).__name__}: {e}", path)
         return {"symbol": symbol, "status": "error", "error": str(e)}
-    found = attach_news(symbol, path)
+    found = attach_news(symbol, path, recheck=recheck_news)
     return {"symbol": symbol, "status": "ok", "new_changes": new, "headlines": found}
 
 

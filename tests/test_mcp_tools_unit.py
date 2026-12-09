@@ -183,8 +183,8 @@ def test_fastmcp_surface_annotations_resources_and_prompts():
     by_name = {t.name: t for t in tools}
     expected_ro = {
         "get_news_sentiment", "search_news", "get_stock_features", "get_feature_history",
-        "get_latest_signals", "get_positions", "get_my_holdings", "get_my_transactions",
-        "get_performance", "list_symbols", "get_market_weather", "get_catalysts",
+        "get_my_holdings", "get_my_transactions",
+        "list_symbols", "get_market_weather", "get_catalysts",
         "get_daily_action", "get_lot_advice", "get_pipeline_health", "get_eval_batch",
     }
     assert expected_ro <= set(by_name.keys())

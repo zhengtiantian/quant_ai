@@ -1,5 +1,5 @@
 """get_my_holdings / get_my_transactions read quant_ai's markets portfolio and keep the shape
-portfolio_agent relies on; without the markets routes they fall back to quant_api."""
+portfolio_agent relies on; when markets routes are unavailable they return an unavailable payload."""
 
 import json
 import sys
@@ -45,17 +45,16 @@ class MarketsHoldingsTest(unittest.TestCase):
         flags = pa._portfolio_checks(out, [])
         self.assertTrue(any("INTC" in json.dumps(f) for f in flags))
 
-    def test_tool_prefers_markets_and_falls_back_to_quant_api(self):
+    def test_tool_reads_markets_and_reports_unavailable_when_down(self):
         with mock.patch.object(ms, "_markets_get", return_value=STATE), mock.patch.object(ms, "_get") as api:
             body = json.loads(ms.get_my_holdings())
             tx = json.loads(ms.get_my_transactions("intc"))
         api.assert_not_called()
         self.assertEqual(body["source"], "quant_ai markets")
         self.assertEqual([(t["id"], t["side"]) for t in tx], [(1, "BUY")])
-        with mock.patch.object(ms, "_markets_get", return_value=None), \
-             mock.patch.object(ms, "_get", return_value='{"holdings": []}') as api:
-            self.assertEqual(ms.get_my_holdings(), '{"holdings": []}')
-        api.assert_called_once_with("/api/portfolio/holdings")
+        with mock.patch.object(ms, "_markets_get", return_value=None):
+            err = json.loads(ms.get_my_holdings())
+        self.assertIn("error", err)
 
 
 if __name__ == "__main__":

@@ -1,22 +1,15 @@
-"""Portfolio review agent (F.17 / F13) — a second opinion on rule & real-portfolio actions.
+"""Portfolio review agent (F.17 / F13) — a second opinion on real-portfolio actions.
 
 Division of labour:
   - Code gathers context, picks decisions to review, fetches evidence, and runs
     all arithmetic portfolio checks (weight caps, cluster concentration, cash floor,
-    regime exposure, market weather panic).
+    bad-day loss budget, market weather panic).
   - LLM evaluates qualitative news/catalysts around a move (`agree` vs `flag`).
-  - Three explicit gates (now backed by `grounding.py` + `injection_guard.py`) validate
+  - Three explicit gates (backed by `grounding.py` + `injection_guard.py`) validate
     every verdict:
       1. Gate 1 (Schema): JSON structure & value bounds + 1-shot repair round-trip
       2. Gate 2 (Grounding): per-tool citation attribution + tolerance + pct/decimal match
       3. Gate 3 (Business rules): covered symbol validation & demotion of ungrounded flags
-
-Supports:
-  - `mode="real"`: reviews user's actual holdings (`get_my_holdings`), `get_daily_action`
-    recommendations (trim/add/drawdowns/overweight), active advisor limit orders, and
-    real risk limits (`30%` single-stock cap / `70%` chip cluster / `10%` cash floor / VIX).
-  - `mode="paper"`: classic paper-portfolio review (`track_positions` exits + 5%/40% rules).
-  - `mode="both"`: combines both views in one report.
 """
 
 from __future__ import annotations
@@ -241,9 +234,9 @@ def _skipped(decision: dict, why: str) -> dict:
 
 def _portfolio_checks(
     holdings: dict | None,
-    signals: Any,
+    signals: Any = None,
     *,
-    mode: str = "paper",
+    mode: str = "real",
     daily_action: Any = None,
     weather: Any = None,
 ) -> list[dict]:
@@ -252,13 +245,11 @@ def _portfolio_checks(
     if not isinstance(holdings, dict):
         return findings
     rows = holdings.get("holdings") or []
-    totals = holdings.get("totals") or {}
     if not rows:
         return findings
 
-    is_real = mode == "real"
-    max_w = REAL_MAX_POSITION_WEIGHT_PCT if is_real else MAX_POSITION_WEIGHT_PCT
-    warn_w = REAL_CONCENTRATION_WARN_PCT if is_real else CONCENTRATION_WARN_PCT
+    max_w = REAL_MAX_POSITION_WEIGHT_PCT
+    warn_w = REAL_CONCENTRATION_WARN_PCT
 
     for h in rows:
         weight = float(h.get("weightPct") or 0)
@@ -273,134 +264,70 @@ def _portfolio_checks(
                 "limit": max_w,
             })
 
-    if is_real:
-        # Mirror daily_action.portfolio deterministic checks (breaches, bad_day_loss, cash floor).
-        da_port = daily_action.get("portfolio") if isinstance(daily_action, dict) else None
-        if isinstance(da_port, dict):
-            cash_pct = da_port.get("cash_pct")
-            if isinstance(cash_pct, (int, float)) and cash_pct < REAL_MIN_CASH_PCT:
-                findings.append({
-                    "check": "cash_floor",
-                    "severity": "high" if cash_pct <= 2.0 else "medium",
-                    "symbol": None,
-                    "detail": f"Cash is {cash_pct:.1f}% of portfolio (floor {REAL_MIN_CASH_PCT:.0f}%)",
-                    "value": round(float(cash_pct), 2),
-                    "limit": REAL_MIN_CASH_PCT,
-                })
-            cluster_pct = da_port.get("cluster_pct")
-            max_cluster = float(da_port.get("max_cluster_pct") or 70.0)
-            if isinstance(cluster_pct, (int, float)) and cluster_pct > max_cluster:
-                findings.append({
-                    "check": "cluster_concentration",
-                    "severity": "high" if cluster_pct >= 85.0 else "medium",
-                    "symbol": None,
-                    "detail": f"Semiconductor/chip cluster is {cluster_pct:.1f}% (cap {max_cluster:.0f}%)",
-                    "value": round(float(cluster_pct), 2),
-                    "limit": max_cluster,
-                })
-            bad_day = da_port.get("bad_day_loss")
-            budget = da_port.get("loss_budget_usd")
-            if isinstance(bad_day, (int, float)) and isinstance(budget, (int, float)) and budget > 0 and bad_day > budget:
-                findings.append({
-                    "check": "bad_day_loss_budget",
-                    "severity": "high" if bad_day > budget * 1.5 else "medium",
-                    "symbol": None,
-                    "detail": f"1-in-20 bad day estimated loss ${bad_day:.2f} exceeds 5% budget ${budget:.2f}",
-                    "value": round(float(bad_day), 2),
-                    "limit": round(float(budget), 2),
-                })
+    # Mirror daily_action.portfolio deterministic checks (breaches, bad_day_loss, cash floor).
+    da_port = daily_action.get("portfolio") if isinstance(daily_action, dict) else None
+    if isinstance(da_port, dict):
+        cash_pct = da_port.get("cash_pct")
+        if isinstance(cash_pct, (int, float)) and cash_pct < REAL_MIN_CASH_PCT:
+            findings.append({
+                "check": "cash_floor",
+                "severity": "high" if cash_pct <= 2.0 else "medium",
+                "symbol": None,
+                "detail": f"Cash is {cash_pct:.1f}% of portfolio (floor {REAL_MIN_CASH_PCT:.0f}%)",
+                "value": round(float(cash_pct), 2),
+                "limit": REAL_MIN_CASH_PCT,
+            })
+        cluster_pct = da_port.get("cluster_pct")
+        max_cluster = float(da_port.get("max_cluster_pct") or 70.0)
+        if isinstance(cluster_pct, (int, float)) and cluster_pct > max_cluster:
+            findings.append({
+                "check": "cluster_concentration",
+                "severity": "high" if cluster_pct >= 85.0 else "medium",
+                "symbol": None,
+                "detail": f"Semiconductor/chip cluster is {cluster_pct:.1f}% (cap {max_cluster:.0f}%)",
+                "value": round(float(cluster_pct), 2),
+                "limit": max_cluster,
+            })
+        bad_day = da_port.get("bad_day_loss")
+        budget = da_port.get("loss_budget_usd")
+        if isinstance(bad_day, (int, float)) and isinstance(budget, (int, float)) and budget > 0 and bad_day > budget:
+            findings.append({
+                "check": "bad_day_loss_budget",
+                "severity": "high" if bad_day > budget * 1.5 else "medium",
+                "symbol": None,
+                "detail": f"1-in-20 bad day estimated loss ${bad_day:.2f} exceeds 5% budget ${budget:.2f}",
+                "value": round(float(bad_day), 2),
+                "limit": round(float(budget), 2),
+            })
 
-        # Market weather panic check
-        if isinstance(weather, dict):
-            mkt = weather.get("market") if isinstance(weather.get("market"), dict) else weather
-            if isinstance(mkt, dict) and mkt.get("tighten_buys"):
-                reasons = mkt.get("tighten_reasons") or mkt.get("headline") or "market volatility elevated"
-                findings.append({
-                    "check": "market_weather_panic",
-                    "severity": "high",
-                    "symbol": None,
-                    "detail": f"Buy tightening active from market weather: {reasons}",
-                    "value": mkt.get("vix_level"),
-                    "limit": 22.0,
-                })
-    else:
-        invested = float(totals.get("holdingsValue") or 0)
-        total = float(totals.get("totalValue") or 0)
-        if total > 0:
-            exposure = invested / total * 100
-            regime = _regime_of(signals)
-            if regime in ("RISK_OFF", "STRESSED") and exposure > 60:
-                findings.append({
-                    "check": "regime_exposure",
-                    "severity": "medium",
-                    "symbol": None,
-                    "detail": (f"{exposure:.1f}% of capital is invested while the regime is "
-                               f"{regime}; the signal engine is already scaling conviction down"),
-                    "value": round(exposure, 2),
-                    "limit": 60.0,
-                })
+    # Market weather panic check
+    if isinstance(weather, dict):
+        mkt = weather.get("market") if isinstance(weather.get("market"), dict) else weather
+        if isinstance(mkt, dict) and mkt.get("tighten_buys"):
+            reasons = mkt.get("tighten_reasons") or mkt.get("headline") or "market volatility elevated"
+            findings.append({
+                "check": "market_weather_panic",
+                "severity": "high",
+                "symbol": None,
+                "detail": f"Buy tightening active from market weather: {reasons}",
+                "value": mkt.get("vix_level"),
+                "limit": 22.0,
+            })
 
-    held = {str(h.get("symbol")) for h in rows if h.get("symbol")}
-    ranked = {str(s.get("symbol")) for s in _signal_rows(signals)[:10] if s.get("symbol")}
-    if ranked and held and not (held & ranked):
-        findings.append({
-            "check": "signal_alignment",
-            "severity": "medium",
-            "symbol": None,
-            "detail": ("no holding appears in today's top 10 ranked signals — the "
-                       "portfolio and the model currently disagree about what to own"),
-            "value": 0,
-            "limit": 1,
-        })
     return findings
 
 
-def _signal_rows(signals: Any) -> list[dict]:
-    if isinstance(signals, list):
-        return [s for s in signals if isinstance(s, dict)]
-    if isinstance(signals, dict):
-        for key in ("signals", "data", "items"):
-            if isinstance(signals.get(key), list):
-                return [s for s in signals[key] if isinstance(s, dict)]
-    return []
-
-
-def _regime_of(signals: Any) -> str:
-    rows = _signal_rows(signals)
-    return str(rows[0].get("regimeLabel") or rows[0].get("regime_label") or "UNKNOWN") if rows else "UNKNOWN"
-
-
 # =====================================================
-# Choosing Decisions (Paper & Real)
+# Choosing Decisions (Real Portfolio)
 # =====================================================
-
-def _recent_exits(positions: Any, limit: int) -> list[dict]:
-    rows = positions if isinstance(positions, list) else []
-    closed = [p for p in rows if isinstance(p, dict) and p.get("status") == "closed"]
-    closed.sort(key=lambda p: str(p.get("exitDate") or p.get("exit_date") or ""), reverse=True)
-    out = []
-    for p in closed[:limit]:
-        ret = p.get("exitReturn", p.get("exit_return"))
-        out.append({
-            "symbol": p.get("symbol"),
-            "action": "exit",
-            "sourceMode": "paper",
-            "reason": p.get("exitTrigger") or p.get("exit_trigger"),
-            "entryDate": p.get("entryDate") or p.get("entry_date"),
-            "exitDate": p.get("exitDate") or p.get("exit_date"),
-            "daysHeld": p.get("daysHeld", p.get("days_held")),
-            "realisedReturnPct": round(float(ret) * 100, 2) if isinstance(ret, (int, float)) else None,
-        })
-    return out
 
 
 def _real_decisions(
     holdings: Any,
     daily_action: Any,
-    advisor_orders: list[dict],
     limit: int,
 ) -> list[dict]:
-    """Selects real-portfolio actions, drawdowns, overweight holdings, or advisor orders to review."""
+    """Selects real-portfolio actions, drawdowns, or overweight holdings to review."""
     rows = (holdings or {}).get("holdings") or [] if isinstance(holdings, dict) else []
     by_sym = {str(h.get("symbol") or "").upper(): h for h in rows if h.get("symbol")}
 
@@ -453,22 +380,6 @@ def _real_decisions(
                 "dayChangePct": day_chg,
             }))
             seen_syms.add(sym)
-
-    # Priority 2: active advisor limit orders
-    for ord_row in advisor_orders or []:
-        sym = str(ord_row.get("symbol") or "").upper()
-        if not sym or sym in seen_syms:
-            continue
-        held_row = by_sym.get(sym)
-        candidates.append((3, {
-            "symbol": sym,
-            "action": f"advisor_{str(ord_row.get('side') or 'limit').lower()}",
-            "sourceMode": "real",
-            "held": sym in by_sym,
-            "refPrice": (held_row or {}).get("price") or ord_row.get("limit_price"),
-            "reason": f"Advisor limit @ {ord_row.get('limit_price')} ({ord_row.get('status', 'open')})",
-        }))
-        seen_syms.add(sym)
 
     # Fallback: largest holdings by weight so review is always actionable
     remaining = sorted(
@@ -591,14 +502,6 @@ def _evidence_for_real(decision: dict, weather: Any = None, catalysts: Any = Non
     return evidence
 
 
-def _active_advisor_orders() -> list[dict]:
-    try:
-        from markets import advisor
-        return advisor.active_orders() or []
-    except Exception:
-        return []
-
-
 def _record_hint_flags(reviews: list[dict], run_id: str) -> int:
     recorded = 0
     flagged = [r for r in reviews if r.get("verdict") == "flag" and r.get("symbol")]
@@ -703,24 +606,19 @@ def get_portfolio_review(run_id: str) -> Optional[dict[str, Any]]:
 def run_portfolio_review(
     max_decisions: int = MAX_DECISIONS,
     *,
-    mode: str = "paper",
+    mode: str = "real",
     lang: str = "en",
     save_history: bool = False,
     record_hints: bool = False,
 ) -> dict:
-    """Review portfolio decisions (`paper`, `real`, or `both`) plus deterministic checks."""
+    """Review real portfolio decisions plus deterministic risk checks."""
     started = time.time()
-    norm_mode = (mode or "paper").strip().lower()
-    if norm_mode not in ("paper", "real", "both"):
-        norm_mode = "paper"
+    norm_mode = "real"
 
     holdings = _call("get_my_holdings")
-    signals = _call("get_latest_signals", {"limit": 10})
-    positions = _call("get_positions") if norm_mode in ("paper", "both") else []
-    daily_action = _call("get_daily_action") if norm_mode in ("real", "both") else None
-    weather = _call("get_market_weather") if norm_mode in ("real", "both") else None
-    catalysts = _call("get_catalysts", {"scope": "held", "days": 14}) if norm_mode in ("real", "both") else None
-    advisor_orders = _active_advisor_orders() if norm_mode in ("real", "both") else []
+    daily_action = _call("get_daily_action")
+    weather = _call("get_market_weather")
+    catalysts = _call("get_catalysts", {"scope": "held", "days": 14})
 
     held_syms = {
         str(h.get("symbol") or "").upper()
@@ -732,36 +630,19 @@ def run_portfolio_review(
         for w in ((holdings or {}).get("watchlist") or [])
         if isinstance(w, dict) and w.get("symbol")
     }
-    paper_syms = {
-        str(p.get("symbol") or "").upper()
-        for p in (positions if isinstance(positions, list) else [])
-        if isinstance(p, dict) and p.get("symbol")
-    }
-    sig_syms = {str(s.get("symbol") or "").upper() for s in _signal_rows(signals) if s.get("symbol")}
-    allowed_symbols = held_syms | watch_syms | paper_syms | sig_syms
+    allowed_symbols = held_syms | watch_syms
 
     reviews: list[dict] = []
-    if norm_mode in ("real", "both"):
-        real_decs = _real_decisions(holdings, daily_action, advisor_orders, max_decisions)
-        for dec in real_decs:
-            ev = _evidence_for_real(dec, weather=weather, catalysts=catalysts)
-            reviews.append(
-                _review_one(dec, ev, None, allowed_symbols=allowed_symbols or None, lang=lang)
-            )
-
-    if norm_mode in ("paper", "both"):
-        paper_decs = _recent_exits(positions, max_decisions)
-        for dec in paper_decs:
-            ev = _evidence_for(dec)
-            obs = _observed_values(e["result"] for e in ev)
-            reviews.append(
-                _review_one(dec, ev, obs, allowed_symbols=allowed_symbols or None, lang=lang)
-            )
+    real_decs = _real_decisions(holdings, daily_action, max_decisions)
+    for dec in real_decs:
+        ev = _evidence_for_real(dec, weather=weather, catalysts=catalysts)
+        reviews.append(
+            _review_one(dec, ev, None, allowed_symbols=allowed_symbols or None, lang=lang)
+        )
 
     findings = _portfolio_checks(
         holdings,
-        signals,
-        mode="real" if norm_mode in ("real", "both") else "paper",
+        mode="real",
         daily_action=daily_action,
         weather=weather,
     )
@@ -769,15 +650,16 @@ def run_portfolio_review(
     run_id = uuid.uuid4().hex[:12]
 
     hints_recorded = 0
-    if record_hints and norm_mode in ("real", "both"):
+    if record_hints:
         hints_recorded = _record_hint_flags(reviews, run_id)
 
+    weather_sev = ((weather or {}).get("market") or {}).get("severity") if isinstance(weather, dict) else None
     report = {
         "run_id": run_id,
         "mode": norm_mode,
         "lang": lang,
         "asOf": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "regime": _regime_of(signals),
+        "regime": str(weather_sev or "real"),
         "decisionsReviewed": len(reviews),
         "verdicts": counts,
         "findingsCount": len(findings),

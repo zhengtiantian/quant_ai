@@ -8,14 +8,14 @@ and asked to make the strongest honest case against it, citing only the packet:
     (daily_action.REBOUND, from quant_data research/models/drop_rebound.py) and the drift after news
     events (NEWS_DRIFTS, from research/models/news_events.py)
   - analysts' rating and target changes of the last 30 days (analysts.py), catalysts within 7 days
-    (lot_advisor), N.6's latest storyline judgment (news_linkage.py) and the week's headlines (advisor.news)
+    (lot_advisor), N.6's latest storyline judgment (news_linkage.py) and the week's headlines (news_store.recent_news)
 Headlines pass the injection guard. Every point must cite ids of the packet, as N.6's judge requires; an
 answer that cites anything else is retried once and then stored as invalid.
 
 It runs when a held stock falls >= 2 x ATR in a session (checked every 30 minutes while the market is
 open), when the buy gate starts refusing an add (hint_scores, after the close), and when the user asks on
 the holdings page. Automatic runs are once per stock and session and at most AUTO_PER_DAY a day. A hint
-only: daily_action and the advisor do not read it. Each valid one is logged as a blocking hint
+only: daily_action does not read it. Each valid one is logged as a blocking hint
 (hint_scores) and scored against having bought at that session's close.
 """
 from __future__ import annotations
@@ -216,7 +216,7 @@ def _finish(rid: int, status: str, path: Optional[Path], **cols: Any) -> None:
 # ------------------------------------------------------------------ the packet
 
 def packet(symbol: str, path: Optional[Path] = None, state: Optional[Dict[str, Any]] = None,
-           news_fn=None, analysts_fn=None, judgment_fn=None, release_fn=None, filing_fn=None,
+           news_fn=None, analysts_fn=None, judgment_fn=None,
            market_fn=None) -> Tuple[str, Dict[str, Dict[str, Any]], Dict[str, Any]]:
     """The text Claude reads, the citable ids behind it, and the facts kept with the answer."""
     from . import daily_action, lot_advisor, risk_rules
@@ -315,21 +315,6 @@ def packet(symbol: str, path: Optional[Path] = None, state: Optional[Dict[str, A
         fact(f"Analyst {a['graded_at'][:10]} {a['firm']}: {a['text']}")
     for c in cats:
         fact(f"Catalyst in {c.get('days_away')} days ({c.get('date')}): {c.get('title')} [{c.get('impact')}]")
-    fc = (filing_fn or _filing_change)(symbol)
-    if fc:
-        from . import filing_changes
-        fact(filing_changes.describe(fc, "en"))
-    rel = (release_fn or latest_release)(symbol)
-    if rel and rel.get("stale"):
-        fact(f"The latest earnings report ({rel['report']}) has not been read from its 8-K yet; no release facts are given.")
-    elif rel:
-        guide = (f"{rel.get('next_guide_low')}-{rel.get('next_guide_high')}" if rel.get("next_guide_low") is not None
-                 else "none given")
-        line = screen(str(rel.get("one_line") or "")).text
-        fact(f"Latest earnings release ({rel['date']}, read from the 8-K by a local model; check against the release): "
-             f"full-year outlook {rel.get('full_year_outlook') or 'none'}; next-quarter revenue guidance {guide} (units as "
-             f"reported); margin outlook {rel.get('margin_outlook') or 'n/a'}; tone {rel.get('tone')}"
-             + ("; restructuring announced" if rel.get("restructuring") else "") + (f". In one line: {line}" if line else "") + ".")
     j = (judgment_fn or _judgment)(symbol)
     if j:
         fact(f"News-storyline judgment {str(j.get('at'))[:16]}: {(j.get('label') or {}).get('en')}; {(j.get('summary') or {}).get('en')}")
@@ -365,57 +350,6 @@ def _analyst_changes(symbol: str, since: str, path: Optional[Path]) -> List[Dict
     return [{"graded_at": r["graded_at"], "firm": r["firm"], "text": analysts.describe(r), "direction": analysts.direction(r)} for r in rows]
 
 
-def _filing_change(symbol: str) -> Optional[Dict[str, Any]]:
-    try:
-        from . import filing_changes
-        return filing_changes.get(symbol)
-    except Exception:  # noqa: BLE001 - no file: the packet goes without it
-        return None
-
-
-RELEASES_FILE = Path(os.getenv("RELEASE_FEATURES_FILE", "/Volumes/Data4T/earnings_policy/release_features.jsonl"))
-RELEASE_MAX_DAYS = 120          # an older release is not the latest report any more
-_releases: Dict[str, Any] = {"mtime": None, "by_symbol": {}}
-
-
-def latest_release(symbol: str, today: Optional[str] = None) -> Optional[Dict[str, Any]]:
-    """The symbol's latest extracted earnings release (quant_data earnings_releases.py) of the last 120 days."""
-    try:
-        mt = RELEASES_FILE.stat().st_mtime
-    except OSError:
-        return None
-    if _releases["mtime"] != mt:
-        by: Dict[str, List[Dict[str, Any]]] = {}
-        for line in RELEASES_FILE.read_text().splitlines():
-            try:
-                r = json.loads(line)
-            except ValueError:
-                continue
-            if r.get("symbol") and r.get("date"):
-                by.setdefault(r["symbol"], []).append(r)
-        _releases.update(mtime=mt, by_symbol={k: sorted(v, key=lambda r: r["date"]) for k, v in by.items()})
-    day = today or datetime.utcnow().strftime("%Y-%m-%d")
-    rows = [r for r in _releases["by_symbol"].get(symbol, []) if r["date"] <= day]
-    last_report = _last_report_day(symbol, day)
-    if not rows or rows[-1]["date"] < (last_report or ""):
-        # the file is refreshed by hand (earnings_releases.py extract): a report after the newest row
-        # has not been read yet, and an older release must not stand in for it
-        return {"stale": True, "report": last_report} if last_report else None
-    r = rows[-1]
-    age = (datetime.strptime(day, "%Y-%m-%d") - datetime.strptime(r["date"], "%Y-%m-%d")).days
-    return r if age <= RELEASE_MAX_DAYS else None
-
-
-def _last_report_day(symbol: str, day: str) -> Optional[str]:
-    """The calendar day of the symbol's latest reported earnings on or before `day` (earnings_policy's file)."""
-    try:
-        rows = json.loads((RELEASES_FILE.parent / f"{symbol}.earnings.json").read_text())
-    except (OSError, ValueError):
-        return None
-    days = [str(r.get("time"))[:10] for r in rows if r.get("eps") is not None and str(r.get("time"))[:10] <= day]
-    return max(days) if days else None
-
-
 def _judgment(symbol: str) -> Optional[Dict[str, Any]]:
     try:
         from . import news_linkage
@@ -425,8 +359,8 @@ def _judgment(symbol: str) -> Optional[Dict[str, Any]]:
 
 
 def _news(symbol: str) -> List[Dict[str, Any]]:
-    from . import advisor
-    return advisor.news([symbol], days=NEWS_DAYS, per_symbol=NEWS_PER_SYMBOL).get(symbol) or []
+    from . import news_store
+    return news_store.recent_news([symbol], days=NEWS_DAYS, per_symbol=NEWS_PER_SYMBOL).get(symbol) or []
 
 
 # ------------------------------------------------------------------ Claude

@@ -105,18 +105,18 @@ class ToolBridgeTests(unittest.TestCase):
                 raise RuntimeError("mcp server unreachable")
 
         with patch.object(agent.mcp_client, "get_client", return_value=Boom()):
-            out = agent.execute_tool("get_positions", {})
+            out = agent.execute_tool("get_my_holdings", {})
         self.assertIn("error", out)
         self.assertIn("mcp server unreachable", out)
 
     def test_tool_specs_come_from_mcp(self):
         class Fake:
             def openai_tools(self):
-                return [{"type": "function", "function": {"name": "get_positions"}}]
+                return [{"type": "function", "function": {"name": "get_my_holdings"}}]
 
         with patch.object(agent.mcp_client, "get_client", return_value=Fake()):
             specs = agent.get_tool_specs()
-        self.assertEqual(specs[0]["function"]["name"], "get_positions")
+        self.assertEqual(specs[0]["function"]["name"], "get_my_holdings")
 
 
 if __name__ == "__main__":

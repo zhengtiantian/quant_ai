@@ -43,10 +43,8 @@ CRITICAL_AIRFLOW_DAGS = (
     "backfill_1_collect_and_match",
     "backfill_2_enrich_and_features",
     "daily_signal_pipeline",
-    "daily_advice",
-    "weekly_model_training",
+    "drop_causes",
     "weekly_inst13f_holdings",
-    "filing_changes",
 )
 EXPECTED_UNPAUSED_DAGS = (
     *CRITICAL_AIRFLOW_DAGS,
@@ -71,7 +69,6 @@ STAGES = [
     ("prices", "stock_prices_history", "price", {"weekdays": 2}, "price_history_backfill / daily_price"),
     ("macro", "macro_indicators", "date", {"weekdays": 2}, "daily_signal_pipeline macro"),
     ("features", "daily_symbol_features", "trade_date", {"weekdays": 2}, "daily_signal_pipeline daily_features"),
-    ("signals", "daily_signals", "trade_date", {"weekdays": 2}, "daily_signal_pipeline score_signals"),
 ]
 
 _state: Dict[str, Any] = {"checked_at": None, "ok": None, "stages": [], "problems": []}
@@ -284,9 +281,8 @@ def _check_data4t_files(now: datetime, data_dir: Path = DATA_DIR) -> Tuple[List[
             f"data4t volume: {prob}"
         ]
     checks = [
-        ("daily advice", _mtime_utc(data_dir / "daily_advice" / "latest.json"), {"weekdays": 2}, "daily_advice (08:30/12:30/16:30 NY)"),
+        ("drop causes", _mtime_utc(data_dir / "daily_advice" / "latest.json"), {"weekdays": 2}, "drop_causes (08:30/12:30/16:30 NY)"),
         ("market snapshots", _newest_snapshot_date(data_dir / "market_snapshots" / "options"), {"weekdays": 2}, "market_snapshots (16:15 NY)"),
-        ("filing changes", _mtime_utc(data_dir / "filing_changes" / "latest.json"), {"weekdays": 3}, "filing_changes (17:45 NY)"),
     ]
     stages: List[Dict[str, Any]] = []
     problems: List[str] = []
@@ -366,28 +362,20 @@ def _check_airflow(now: datetime, airflow_conn: Optional[str] = None) -> Tuple[L
         if why_fail:
             problems.append(f"airflow failures (24h): {why_fail}")
 
-        # 3. Weekly jobs freshness (13F + model training)
+        # 3. Weekly jobs freshness (13F)
         cur.execute(
             "SELECT dag_id, MAX(end_date) FROM dag_run "
-            "WHERE dag_id IN ('weekly_model_training', 'weekly_inst13f_holdings') AND state = 'success' "
+            "WHERE dag_id = 'weekly_inst13f_holdings' AND state = 'success' "
             "GROUP BY dag_id"
         )
         weekly_map = {d: _as_utc(ts) for d, ts in cur.fetchall()}
-        weekly_probs = []
-        weekly_dates = []
-        for wd in ("weekly_inst13f_holdings", "weekly_model_training"):
-            ts = weekly_map.get(wd)
-            if ts:
-                weekly_dates.append(ts)
-            w = judge(ts, {"days": 9}, now)
-            if w:
-                weekly_probs.append(f"{wd} ({w})")
-        why_weekly = "; ".join(weekly_probs) if weekly_probs else None
-        oldest_weekly = min(weekly_dates) if len(weekly_dates) == 2 else None
-        stages.append({"stage": "airflow weekly", "newest": oldest_weekly.isoformat() if oldest_weekly else None,
-                       "ok": why_weekly is None, "problem": why_weekly, "producer": "weekly_inst13f_holdings & weekly_model_training"})
-        if why_weekly:
-            problems.append(f"airflow weekly: {why_weekly}")
+        ts = weekly_map.get("weekly_inst13f_holdings")
+        why_weekly = judge(ts, {"days": 9}, now)
+        why_weekly_msg = f"weekly_inst13f_holdings ({why_weekly})" if why_weekly else None
+        stages.append({"stage": "airflow weekly", "newest": ts.isoformat() if ts else None,
+                       "ok": why_weekly_msg is None, "problem": why_weekly_msg, "producer": "weekly_inst13f_holdings"})
+        if why_weekly_msg:
+            problems.append(f"airflow weekly: {why_weekly_msg}")
 
         # 4. Expected active DAGs unexpectedly paused
         cur.execute(

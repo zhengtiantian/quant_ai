@@ -50,7 +50,6 @@ _HEADERS = {"Authorization": "Bearer lm-studio", "Content-Type": "application/js
 STOCK_TOOLS = frozenset({
     "get_daily_action",
     "get_stock_features",
-    "get_signals",
     "get_catalysts",
     "get_news_sentiment",
     "search_news",
@@ -60,10 +59,9 @@ STOCK_TOOLS = frozenset({
 
 PORTFOLIO_TOOLS = frozenset({
     "get_market_weather",
-    "get_positions",
+    "get_my_holdings",
     "get_daily_action",
     "get_catalysts",
-    "get_trades",
     "get_pipeline_health",
     "search_news",
 })
@@ -73,7 +71,7 @@ SYSTEM_PROMPT = (
     "to ground your analysis in real platform data, then write a concise research note: "
     "stance (bullish/bearish/neutral), confidence (high/medium/low), and reasoning tied to "
     "the numbers you retrieved. Prioritize get_daily_action, get_catalysts, get_market_weather, "
-    "get_stock_features, get_signals, and get_news_sentiment where relevant. Call each tool at most "
+    "get_stock_features, and get_news_sentiment where relevant. Call each tool at most "
     "once per symbol/args. If a tool returns no data, say so and move on — do NOT retry it. "
     "You never execute trades; you only analyze.\n" + injection_guard.UNTRUSTED_DATA_RULE
 )

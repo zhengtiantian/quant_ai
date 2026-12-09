@@ -39,8 +39,8 @@ TRIGGERED_BY = {"backfill_2_enrich_and_features": "backfill_1_collect_and_match"
 NAMES = {
     "backfill_1_collect_and_match": "Nightly news collect & company match",
     "backfill_2_enrich_and_features": "News enrichment & features",
-    "daily_signal_pipeline": "Daily signal pipeline",
-    "daily_advice": "Daily advice (model)",
+    "daily_signal_pipeline": "Daily EOD data & feature pipeline",
+    "drop_causes": "Drop-cause attribution & macro baseline",
     "gdelt_batch_verify": "GDELT data check",
     "gdelt_hourly": "Hourly GDELT news & company match",
     "job_agent_morning": "Job Agent morning (IE + China full + EU/ME ATS)",
@@ -57,7 +57,6 @@ NAMES = {
     "universe_news_backfill_1130": "Universe news backfill (midday)",
     "universe_news_backfill_1630": "Universe news backfill (evening)",
     "weekly_inst13f_holdings": "Weekly 13F holdings",
-    "weekly_model_training": "Weekly model training",
 }
 AIRFLOW_STATE = {"success": "done", "failed": "failed", "running": "running", "queued": "running",
                  "upstream_failed": "failed"}

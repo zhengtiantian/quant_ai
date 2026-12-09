@@ -73,7 +73,7 @@ class AgentF12EventTests(unittest.TestCase):
 
     def test_scope_inference_and_tool_subsetting(self):
         all_specs = [_spec(n) for n in (
-            "get_daily_action", "get_stock_features", "get_positions",
+            "get_daily_action", "get_stock_features", "get_my_holdings",
             "get_market_weather", "get_backtest_runs", "get_catalysts",
         )]
         with patch.object(agent, "get_tool_specs", return_value=all_specs):
@@ -81,7 +81,7 @@ class AgentF12EventTests(unittest.TestCase):
             port_names = {s["function"]["name"] for s in agent.select_tool_specs("portfolio")}
         self.assertIn("get_stock_features", stock_names)
         self.assertNotIn("get_backtest_runs", stock_names)
-        self.assertIn("get_positions", port_names)
+        self.assertIn("get_my_holdings", port_names)
         self.assertNotIn("get_stock_features", port_names)
         self.assertEqual(agent.infer_scope("查看当前持仓和大盘天气"), "portfolio")
         self.assertEqual(agent.infer_scope("Analyze", symbol="tsla"), "stock")

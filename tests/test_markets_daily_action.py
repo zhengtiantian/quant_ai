@@ -166,16 +166,21 @@ class DailyActionTest(unittest.TestCase):
         self.assertEqual(a["action"], "hold")
         self.assertIn("Cash $0.00 buys 0 shares at $65.00 (keeping 10% in cash)", a["blocks"])
 
-    def test_compute_keeps_the_answer_for_scoring(self):
+    def test_compute_keeps_the_answer_and_attaches_drop_causes(self):
         with tempfile.TemporaryDirectory() as d:
             db = Path(d) / "m.db"
+            drops = {"symbols": {"INTC": {"events": [{"date": "2026-10-30", "ret_pct": -7.5, "driver_type": "company_specific",
+                                                       "cause_en": "Weak margin guidance.", "cause_zh": "毛利率指引疲软。"}]}}}
             out = daily_action.compute(path=db, state=state(), analyze=lambda s, path=None, state=None: advice(),
                                        plan_fn=lambda st, ex, path=None: None, market_fn=lambda path=None: None,
-                                       model_fn=lambda *a, **k: None)
+                                       drops_fn=lambda: drops)
             self.assertEqual(out["actions"][0]["action"], "trim")
+            self.assertTrue(any("Weak margin guidance." in r for r in out["actions"][0]["reasons"]))
+            self.assertEqual(out["symbols"], ["INTC", "SKHY", "TSM", "STX", "GOOGL"])
             import sqlite3
-            rows = sqlite3.connect(db).execute("SELECT symbol, action FROM daily_actions").fetchall()
-            self.assertEqual(rows, [("INTC", "trim")])
+            rows = sqlite3.connect(db).execute("SELECT symbol, action FROM daily_actions ORDER BY symbol").fetchall()
+            self.assertEqual(len(rows), 5)
+            self.assertIn(("INTC", "trim"), rows)
 
 
 if __name__ == "__main__":
@@ -203,21 +208,6 @@ class WeekReportsTest(unittest.TestCase):
         self.assertNotIn("text", w)
         self.assertEqual(acts[0]["notes"], [])
         self.assertIsNone(daily_action.week_reports(self.nights(("AAA", 0, 5000.0)), acts, 1000.0, 20000.0))
-
-
-class NightsFromAdviceTest(unittest.TestCase):
-    def test_reports_within_five_sessions_from_latest_json(self):
-        from unittest import mock
-        adv = {"symbols": {"AAA": {"barrier": {"atr": 2.0, "close": 100.0, "calendar": {"to_report_days": 2}}},
-                           "BBB": {"barrier": {"atr": 2.0, "close": 100.0, "calendar": {"to_report_days": 40}}}}}
-        st = {"holdings": [{"symbol": "AAA"}, {"symbol": "BBB"}, {"symbol": "CCC"}]}
-        ex = {"mv": {"AAA": 10000.0, "BBB": 10000.0, "CCC": 5000.0}}
-        with mock.patch.object(daily_action.model_advice, "load", return_value=adv):
-            n = daily_action._nights_from_advice(st, ex)
-        self.assertEqual(list(n), ["AAA"])
-        # 1.6 x 2% ATR = 3.2% typical, x EVENT_K 2.635 = 8.4% (rounded) of $10,000
-        self.assertAlmostEqual(n["AAA"]["loss_usd"], 10000.0 * n["AAA"]["loss_pct"] / 100, places=2)
-        self.assertEqual(n["AAA"]["sessions_away"], 2)
 
 
 class MarketWeatherTest(unittest.TestCase):
@@ -335,12 +325,6 @@ class MarketWeatherTest(unittest.TestCase):
             self.assertEqual(sum(1 for t in titles if "多晶硅" in t), 1)
 
     def test_compute_passes_market_and_exposes_chinese_breaches_and_budget(self):
-        seen = {}
-
-        def fake_model(*args, **kwargs):
-            seen["market"] = kwargs.get("market")
-            return None
-
         fake_market = {"state": "fearful", "severity": "critical", "tighten_buys": True,
                        "label": "fearful", "label_zh": "恐慌", "n": 66, "up5": 67, "mean5": 0.86, "p10_5": -4.6}
         with tempfile.TemporaryDirectory() as d:
@@ -349,12 +333,43 @@ class MarketWeatherTest(unittest.TestCase):
                 path=db, state=state(), analyze=lambda s, path=None, state=None: advice(),
                 plan_fn=lambda st, ex, path=None: {"sell": {}, "total_usd": 0.0, "bad_day_loss_before": 1400.0},
                 market_fn=lambda path=None: fake_market,
-                model_fn=fake_model,
+                drops_fn=lambda: {},
             )
-            self.assertEqual(seen["market"], fake_market)
             p = out["portfolio"]
             self.assertEqual(p["market"], fake_market)
+            self.assertTrue(any("Market: fearful" in r for r in out["actions"][0]["reasons"]))
             self.assertEqual(p["bad_day_loss"], 1400.0)
             self.assertGreater(p["loss_budget_usd"], 0)
             self.assertTrue(any("芯片 / 存储类" in line for line in p["breaches_zh"]))
             self.assertTrue(any("现金仅占组合" in line for line in p["breaches_zh"]))
+
+    def test_decide_and_compute_surface_wall_street_alerts_and_caution_buy(self):
+        alerts = {
+            "summary_en": "[T1] Goldman Sachs (12-03): Downgraded to Neutral from Buy",
+            "summary_zh": "[大行]Goldman Sachs（12-03）下调至 Neutral（原 Buy）",
+            "caution_buy": True,
+        }
+        ex = risk_rules.exposure({"holdings": [{"symbol": "GOOGL", "market_value": 1000.0}], "cash": 9000.0})
+        holding = {"symbol": "GOOGL", "quantity": 5.0, "avg_cost": 220.0, "market_value": 1000.0, "quote": {"price": 200.0}}
+        adv = {"stats": {"atr14": 8.0, "stabilized": True}, "catalysts_7d": [], "dip_guardrail": {"anchor_cost": 220.0}}
+        res = daily_action.decide("GOOGL", holding, ex, adv, analyst_alerts=alerts)
+        self.assertEqual(res["action"], "add")
+        self.assertIn("caution: major Wall Street downgrade", res["headline"])
+        self.assertIn("一线大行降级", res["headline_zh"])
+        analyst_notes = [n for n in res["notes"] if n.get("section") == "analysts"]
+        self.assertEqual(len(analyst_notes), 2)
+        self.assertEqual(res["labels"]["analysts"]["zh"], "华尔街评级（近 7 天）")
+
+        with tempfile.TemporaryDirectory() as d:
+            db = Path(d) / "m.db"
+            out = daily_action.compute(
+                path=db,
+                state={"holdings": [holding], "cash": 9000.0},
+                analyze=lambda s, path=None, state=None: adv,
+                plan_fn=lambda st, ex2, path=None: {"sell": {}, "total_usd": 0.0, "bad_day_loss_before": 100.0},
+                market_fn=lambda path=None: {"state": "normal", "severity": "info", "tighten_buys": False, "label": "normal", "label_zh": "正常", "n": 50, "up5": 55, "mean5": 0.3, "p10_5": -2.0},
+                drops_fn=lambda: {},
+                analysts_fn=lambda syms, p: {"GOOGL": alerts},
+            )
+            self.assertEqual(out["actions"][0]["analyst_alerts"], alerts)
+

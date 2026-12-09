@@ -42,6 +42,7 @@ EVENT_K = 2.635
 MEDIAN_OF_MEAN_ABS = 0.845          # median |x| / mean |x| for a normal move
 REPORT_MOVE_PER_ATR = 1.6           # fallback: median report move ~ 1.6 x ATR% (4.36% vs ~2.7% ATR, 102 stocks)
 HALFLIFE = 20
+PROXY_VOL_SCALE = 1.25
 ADVICE_FILE = Path(os.getenv("ADVICE_FILE", "/Volumes/Data4T/daily_advice/latest.json"))
 LIVE_MACRO_TTL = 300
 
@@ -75,22 +76,109 @@ ELECTIONS = "On the 5 US election days 2016-2024 SPY rose each day and in 4 of 5
 ELECTIONS_ZH = "2016–2024 年 5 次美国大选当天 SPY 都上涨，次日 4 涨 1 跌（只有 5 例，不是预测）"
 
 
-def ewma_cov(symbols: List[str], chart_fn: Optional[Callable] = None, path=None, cutoff: Optional[str] = None) -> Optional[np.ndarray]:
-    """Daily covariance with EWMA weights (half-life HALFLIFE sessions) over the dates all symbols have."""
-    closes = {}
+def aligned_returns_with_proxy(
+    symbols: List[str],
+    min_bars: int = 40,
+    chart_fn: Optional[Callable] = None,
+    path=None,
+    cutoff: Optional[str] = None,
+    cluster_symbols: Optional[set] = None,
+) -> tuple[Optional[np.ndarray], List[str]]:
+    """Log-return matrix over common dates; newly listed stocks (< min_bars) use scaled SOXX/SPY proxy."""
+    if not symbols:
+        return None, []
+    c_fn = chart_fn or pf.get_chart
+    closes: Dict[str, Dict[str, float]] = {}
     for s in symbols:
-        c = (chart_fn or pf.get_chart)(s, "6m", path).get("candles") or []
-        closes[s] = {x["time"]: float(x["close"]) for x in c if not x.get("partial") and x.get("close") and (cutoff is None or x["time"] <= cutoff)}
-    common = sorted(set.intersection(*(set(v) for v in closes.values()))) if closes else []
-    if len(common) < 40:
-        return None
-    px = np.array([[closes[s][d] for s in symbols] for d in common])
-    r = np.diff(np.log(px), axis=0)
+        c = (c_fn(s, "6m", path) or {}).get("candles") or []
+        closes[s] = {
+            x["time"]: float(x["close"])
+            for x in c
+            if not x.get("partial") and x.get("close") and (cutoff is None or x["time"] <= cutoff)
+        }
+
+    rich = [s for s in symbols if len(closes[s]) >= min_bars]
+    short = [s for s in symbols if len(closes[s]) < min_bars]
+    if not short:
+        common = sorted(set.intersection(*(set(closes[s].keys()) for s in symbols)))
+        if len(common) < min_bars:
+            return None, []
+        px = np.array([[closes[s][d] for s in symbols] for d in common], dtype=float)
+        return np.diff(np.log(px), axis=0), []
+
+    from .lot_advisor import SEMI_MEMORY_CLUSTER
+    cls_set = cluster_symbols if cluster_symbols is not None else SEMI_MEMORY_CLUSTER
+
+    proxy_closes: Dict[str, Dict[str, float]] = {}
+    def _load_proxy(pticker: str) -> Dict[str, float]:
+        if pticker not in proxy_closes:
+            try:
+                pc = (c_fn(pticker, "6m", path) or {}).get("candles") or []
+                proxy_closes[pticker] = {
+                    x["time"]: float(x["close"])
+                    for x in pc
+                    if not x.get("partial") and x.get("close") and (cutoff is None or x["time"] <= cutoff)
+                }
+            except Exception:  # noqa: BLE001
+                proxy_closes[pticker] = {}
+        return proxy_closes[pticker]
+
+    proxy_for: Dict[str, str] = {}
+    series_for_dates: List[set[str]] = [set(closes[s].keys()) for s in rich]
+    for s in short:
+        preferred = "SOXX" if s in cls_set else "SPY"
+        p_map = _load_proxy(preferred)
+        chosen = preferred
+        if len(p_map) < min_bars and preferred != "SPY":
+            p_map = _load_proxy("SPY")
+            chosen = "SPY"
+        if len(p_map) < min_bars:
+            return None, []
+        proxy_for[s] = chosen
+        series_for_dates.append(set(p_map.keys()))
+
+    if not series_for_dates:
+        return None, []
+    common = sorted(set.intersection(*series_for_dates))
+    if len(common) < min_bars:
+        return None, []
+
+    cols: List[np.ndarray] = []
+    for s in symbols:
+        if s in proxy_for:
+            pmap = proxy_closes[proxy_for[s]]
+            vec = np.array([pmap[d] for d in common], dtype=float)
+            cols.append(PROXY_VOL_SCALE * np.diff(np.log(vec)))
+        else:
+            vec = np.array([closes[s][d] for d in common], dtype=float)
+            cols.append(np.diff(np.log(vec)))
+    return np.column_stack(cols), short
+
+
+def ewma_cov_detail(
+    symbols: List[str],
+    chart_fn: Optional[Callable] = None,
+    path=None,
+    cutoff: Optional[str] = None,
+    cluster_symbols: Optional[set] = None,
+) -> tuple[Optional[np.ndarray], List[str]]:
+    """Daily covariance with EWMA weights (half-life HALFLIFE) + list of symbols backed by proxy."""
+    r, proxies = aligned_returns_with_proxy(
+        symbols, min_bars=40, chart_fn=chart_fn, path=path, cutoff=cutoff, cluster_symbols=cluster_symbols
+    )
+    if r is None or len(r) == 0:
+        return None, []
     w = 0.5 ** (np.arange(len(r))[::-1] / HALFLIFE)
     w /= w.sum()
     mu = (w[:, None] * r).sum(0)
     d = r - mu
-    return np.atleast_2d((w[:, None] * d).T @ d)
+    return np.atleast_2d((w[:, None] * d).T @ d), proxies
+
+
+def ewma_cov(symbols: List[str], chart_fn: Optional[Callable] = None, path=None, cutoff: Optional[str] = None) -> Optional[np.ndarray]:
+    """Daily covariance with EWMA weights (half-life HALFLIFE sessions) over the dates all symbols have."""
+    cov, _ = ewma_cov_detail(symbols, chart_fn=chart_fn, path=path, cutoff=cutoff)
+    return cov
 
 
 def day_loss(values: np.ndarray, cov: Optional[np.ndarray]) -> Optional[float]:
@@ -101,12 +189,12 @@ def day_loss(values: np.ndarray, cov: Optional[np.ndarray]) -> Optional[float]:
 
 
 def report_move(symbol: str, report_date, price: Optional[float], atr_pct: Optional[float],
-                implied_fn: Optional[Callable] = None) -> Dict[str, Any]:
+                implied_fn: Optional[Callable] = None, path: Optional[Path] = None) -> Dict[str, Any]:
     """The typical (median absolute) move of this report, from the options straddle, else from the ATR."""
     implied = None
     try:
         from . import events
-        implied = (implied_fn or events.implied_move)(symbol, report_date, price)
+        implied = implied_fn(symbol, report_date, price) if implied_fn else events.implied_move(symbol, report_date, price, path=path)
     except Exception:  # noqa: BLE001 - no options quote: fall back to the ATR
         implied = None
     if implied and implied.get("implied_move_pct"):
@@ -205,13 +293,29 @@ def _upcoming_macro_policy(path=None, today: Optional[date] = None, days: int = 
     end = cur + timedelta(days=days)
     items: List[Dict[str, Any]] = []
 
+    dismissed_ids: set = set()
+    dismissed_sigs: set = set()
     try:
         from . import catalysts
-        for m in catalysts.OFFICIAL_MACRO_SCHEDULE:
+        conn = pf._conn(path)
+        try:
+            for dr in conn.execute("SELECT event_id, event_sig FROM dismissed_catalysts").fetchall():
+                if dr["event_id"]:
+                    dismissed_ids.add(dr["event_id"])
+                if dr["event_sig"]:
+                    dismissed_sigs.add(dr["event_sig"])
+        except Exception:  # noqa: BLE001 - table may not exist in isolated test DBs
+            pass
+        finally:
+            conn.close()
+        for m in catalysts.OFFICIAL_MACRO_SCHEDULE + catalysts._generated_macro_schedule(cur, end):
             d = date.fromisoformat(m["date"])
             if cur <= d <= end:
                 zh_raw = m.get("note_zh") or m["event"]
                 zh_short = re.split(r"[（(:：]", zh_raw, maxsplit=1)[0].strip() or zh_raw
+                sig = catalysts._event_signature("MACRO", m["date"], m["event"], zh_short)
+                if sig in dismissed_sigs:
+                    continue
                 items.append({
                     "date": m["date"], "days_away": (d - cur).days, "kind": "macro",
                     "impact": "high", "title_en": m["event"], "title_zh": zh_short,
@@ -223,7 +327,7 @@ def _upcoming_macro_policy(path=None, today: Optional[date] = None, days: int = 
         conn = pf._conn(path)
         try:
             rows = conn.execute(
-                "SELECT event_date, kind, impact_level, title_zh, title_en FROM collected_catalysts "
+                "SELECT id, event_date, kind, impact_level, title_zh, title_en FROM collected_catalysts "
                 "WHERE symbol = 'MACRO' AND kind IN ('policy', 'macro') AND event_date >= ? AND event_date <= ? "
                 "ORDER BY event_date ASC, CASE impact_level WHEN 'high' THEN 0 ELSE 1 END, id ASC",
                 (cur.isoformat(), end.isoformat()),
@@ -236,6 +340,16 @@ def _upcoming_macro_policy(path=None, today: Optional[date] = None, days: int = 
             t_zh = (r["title_zh"] or r["title_en"] or "").strip()
             if not t_en and not t_zh:
                 continue
+            eid = f"col:{r['id']}"
+            if eid in dismissed_ids:
+                continue
+            if dismissed_sigs:
+                try:
+                    from . import catalysts
+                    if catalysts._event_signature("MACRO", r["event_date"], t_en, t_zh) in dismissed_sigs:
+                        continue
+                except Exception:  # noqa: BLE001
+                    pass
             items.append({
                 "date": r["event_date"], "days_away": (d - cur).days, "kind": r["kind"],
                 "impact": r["impact_level"] or "medium", "title_en": t_en, "title_zh": t_zh,
@@ -485,7 +599,7 @@ def market_state(path=None, features_fn: Optional[Callable] = None, chart_fn: Op
 
 
 def _latest_macro() -> Dict[str, Any]:
-    from . import advisor
-    return advisor._db()["daily_symbol_features"].find_one(
+    from .news_store import get_db
+    return get_db()["daily_symbol_features"].find_one(
         {"symbol": "AAPL", "trade_date": {"$type": "string", "$regex": "^20"}}, sort=[("trade_date", -1)],
         projection={"_id": 0, "trade_date": 1, "macro_vix": 1, "macro_vix_pctile_252d": 1}) or {}

@@ -97,13 +97,12 @@ class RealPortfolioReviewTests(unittest.TestCase):
     def test_real_portfolio_checks_enforce_personal_limits(self):
         findings = pa._portfolio_checks(
             self.REAL_HOLDINGS,
-            [{"symbol": "MSFT", "regimeLabel": "NEUTRAL"}],
             mode="real",
             daily_action=self.DAILY_ACTION,
             weather=self.WEATHER,
         )
         checks = {f["check"] for f in findings}
-        self.assertTrue({"position_weight", "cash_floor", "cluster_concentration", "bad_day_loss_budget", "market_weather_panic", "signal_alignment"} <= checks)
+        self.assertTrue({"position_weight", "cash_floor", "cluster_concentration", "bad_day_loss_budget", "market_weather_panic"} <= checks)
         # NVDA at 28% is under real 30% cap (would have failed paper 5% cap!)
         weight_syms = [f["symbol"] for f in findings if f["check"] == "position_weight"]
         self.assertEqual(weight_syms, ["INTC"])
@@ -112,8 +111,6 @@ class RealPortfolioReviewTests(unittest.TestCase):
         def fake_call(name, args=None):
             if name == "get_my_holdings":
                 return self.REAL_HOLDINGS
-            if name == "get_latest_signals":
-                return [{"symbol": "MSFT", "regimeLabel": "NEUTRAL"}]
             if name == "get_daily_action":
                 return self.DAILY_ACTION
             if name == "get_market_weather":
@@ -136,7 +133,6 @@ class RealPortfolioReviewTests(unittest.TestCase):
         })
 
         with patch.object(pa, "_call", side_effect=fake_call), \
-             patch.object(pa, "_active_advisor_orders", return_value=[]), \
              patch.object(pa, "_chat", return_value=verdict_json), \
              patch.object(pa, "_record_hint_flags", return_value=2) as rec_hints, \
              patch.object(pa, "save_portfolio_review", return_value="run1") as save_hist:

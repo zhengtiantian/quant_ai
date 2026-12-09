@@ -133,7 +133,7 @@ class ThreeLayerCatalystsTest(unittest.TestCase):
                  {"title": "Microsoft Ignite 2026 keynote set for November 18", "url": "https://news.example.com/ignite",
                   "date": "2026-10-29", "source": "Reuters"}
              ]), \
-             mock.patch.object(catalysts.advisor, "news", return_value={}), \
+             mock.patch("markets.news_store.recent_news", return_value={}), \
              mock.patch.object(catalysts, "_get_llm", return_value=fake_llm):
             saved_l2 = catalysts.collect_l2_extracted(days=45, path=self.db, today=date(2026, 10, 30))
         self.assertEqual(saved_l2, 1)
@@ -160,33 +160,6 @@ class ThreeLayerCatalystsTest(unittest.TestCase):
         self.assertTrue(any(e["layer"] == "L2_extracted" and e["symbol"] == "MSFT" for e in feed["per_stock"]["MSFT"]["direct"]))
         self.assertTrue(any(e["layer"] == "L3_web" and e["symbol"] == "NVDA" for e in feed["per_stock"]["NVDA"]["direct"]))
 
-    def test_query_catalysts_persists_and_deletes_history(self):
-        patches = self._patch_l1()
-        for p in patches:
-            p.start()
-            self.addCleanup(p.stop)
-
-        fake_reply = mock.Mock()
-        fake_reply.content = "## 核心结论\n未来一个月 NVDA 财报（11/17，隐含波动 ±7.8%）与 TSM 月度营收（11/10）最关键 [1]。"
-        fake_llm = mock.Mock()
-        fake_llm.model_name = "qwen3.5-9b-mlx"
-        fake_llm.invoke.return_value = fake_reply
-
-        with mock.patch.object(catalysts, "fetch_google_news_rss", return_value=[
-            {"title": "NVDA Q3 preview", "url": "https://example.com/nvda", "date": "2026-10-29", "source": "CNBC"}
-        ]), mock.patch.object(catalysts, "_get_llm", return_value=fake_llm):
-            res = catalysts.query_catalysts("未来一个月什么事件最影响 TSM 和 NVDA？", days=30, path=self.db)
-
-        self.assertIn("核心结论", res["answer"])
-        self.assertEqual(len(res["sources"]), 1)
-        hist = catalysts.list_queries(path=self.db)
-        self.assertEqual(len(hist), 1)
-        catalysts.delete_query(qid=res["id"], path=self.db)
-        self.assertEqual(catalysts.list_queries(path=self.db), [])
-
-
-
-
 class CatalystsApiRouteTest(unittest.TestCase):
     def _client(self, host="127.0.0.1"):
         from fastapi import FastAPI
@@ -199,10 +172,7 @@ class CatalystsApiRouteTest(unittest.TestCase):
 
     def test_routes_work_locally_and_reject_remote(self):
         with mock.patch.object(catalysts, "upcoming_feed", return_value={"timeline": [], "per_stock": {}, "summary": {"total": 0}}), \
-             mock.patch.object(catalysts, "list_queries", return_value=[]), \
-             mock.patch.object(catalysts, "trigger_collection", return_value={"started": ["l2"], "layers": {}}), \
-             mock.patch.object(catalysts, "query_catalysts", return_value={"id": 1, "answer": "ok", "sources": []}), \
-             mock.patch.object(catalysts, "delete_query"):
+             mock.patch.object(catalysts, "trigger_collection", return_value={"started": ["l2"], "layers": {}}):
             c = self._client("127.0.0.1")
             r_feed = c.get("/api/markets/catalysts?days=30&scope=all")
             self.assertEqual(r_feed.status_code, 200)
@@ -211,13 +181,6 @@ class CatalystsApiRouteTest(unittest.TestCase):
             r_col = c.post("/api/markets/catalysts/collect", json={"layer": "l2", "days": 45})
             self.assertEqual(r_col.status_code, 200)
             self.assertEqual(r_col.json()["started"], ["l2"])
-
-            r_q = c.post("/api/markets/catalysts/query", json={"question": "TSM 财报什么时候", "days": 30, "mode": "fast"})
-            self.assertEqual(r_q.status_code, 200)
-            self.assertEqual(r_q.json()["result"]["answer"], "ok")
-
-            r_del = c.post("/api/markets/catalysts/history/delete", json={"id": 1})
-            self.assertEqual(r_del.status_code, 200)
 
             remote = self._client("198.51.100.7")
             self.assertEqual(remote.get("/api/markets/catalysts").status_code, 403)
@@ -299,6 +262,198 @@ class WebSweepAndCalendarFixesTest(unittest.TestCase):
         self.assertEqual((en, zh), ("Direct Financial Obligation: debt issued or borrowed", "发债/新增借款"))
         self.assertEqual(catalysts.sec_text("8-K", ["1.01", "3.03"])[1], "重大协议；证券持有人权利变更")
         self.assertEqual(catalysts.sec_text("6-K", [])[0], "Foreign Issuer Report (6-K)")
+
+
+class F16OptimizationsTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = Path(self.tmp.name) / "f16.db"
+        catalysts.invalidate_feed_cache(self.db)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_semantic_dedupe_collapses_dupes_but_preserves_distinct_speakers(self):
+        events_in = [
+            {
+                "id": "col:1", "layer": "L3_web", "kind": "product", "symbol": "NVDA",
+                "affected_symbols": ["NVDA"], "date": "2026-12-06", "date_precision": "exact",
+                "impact_level": "high", "title_zh": "NeurIPS 2026 大会", "title_en": "NeurIPS 2026 AI conference",
+                "detail_zh": "d1", "detail_en": "d1", "source_title": "S1", "source_url": "https://neurips.cc/Conferences/2026/Dates",
+            },
+            {
+                "id": "col:2", "layer": "L3_web", "kind": "product", "symbol": "MACRO",
+                "affected_symbols": ["NVDA", "GOOGL"], "date": "2026-12-06", "date_precision": "exact",
+                "impact_level": "medium", "title_zh": "NeurIPS 2026", "title_en": "NeurIPS 2026 AI conference (Sydney main site)",
+                "detail_zh": "d2", "detail_en": "d2", "source_title": "S2", "source_url": "https://neurips.cc/Conferences/current/Dates",
+            },
+            {
+                "id": "col:3", "layer": "L3_web", "kind": "product", "symbol": "GOOGL",
+                "affected_symbols": ["GOOGL"], "date": "2026-12-09", "date_precision": "exact",
+                "impact_level": "medium", "title_zh": "NeurIPS 2026 大会", "title_en": "NeurIPS 2026 AI Conference (multi-site)",
+                "detail_zh": "d3", "detail_en": "d3", "source_title": "S3", "source_url": "https://neurips.cc/",
+            },
+            {
+                "id": "col:4", "layer": "L3_web", "kind": "product", "symbol": "AMD",
+                "affected_symbols": ["AMD"], "date": "2027-01-05", "date_precision": "exact",
+                "impact_level": "high", "title_zh": "AMD CES 2027 发布", "title_en": "AMD CES 2027 launch event",
+                "detail_zh": "amd1", "detail_en": "amd1", "source_title": "AMD1", "source_url": "https://guru3d.com/amd-ces",
+            },
+            {
+                "id": "col:5", "layer": "L3_web", "kind": "product", "symbol": "AMD",
+                "affected_symbols": ["AMD"], "date": "2027-01-05", "date_precision": "exact",
+                "impact_level": "medium", "title_zh": "AMD CES 2027 演讲", "title_en": "AMD CES 2027 keynote (Mandalay Bay)",
+                "detail_zh": "amd2", "detail_en": "amd2", "source_title": "AMD2", "source_url": "https://club386.com/amd-ces",
+            },
+            {
+                "id": "col:6", "layer": "L3_web", "kind": "product", "symbol": "NVDA",
+                "affected_symbols": ["NVDA"], "date": "2027-01-06", "date_precision": "exact",
+                "impact_level": "high", "title_zh": "NVIDIA CES 2027 演讲", "title_en": "CES 2027: NVIDIA Physical AI session",
+                "detail_zh": "nv", "detail_en": "nv", "source_title": "CES", "source_url": "https://www.ces.tech/schedule",
+            },
+            {
+                "id": "col:7", "layer": "L3_web", "kind": "corporate", "symbol": "INTC",
+                "affected_symbols": ["INTC"], "date": "2027-01-06", "date_precision": "exact",
+                "impact_level": "high", "title_zh": "联想 CES 2027", "title_en": "CES 2027: Lenovo Tech World keynote at Sphere",
+                "detail_zh": "lenovo", "detail_en": "lenovo", "source_title": "CES", "source_url": "https://ces.tech/lenovo",
+            },
+            {
+                "id": "conf:ces27", "layer": "L1_calendar", "kind": "product", "symbol": "INTC",
+                "affected_symbols": ["INTC"], "date": "2027-01-06", "date_precision": "exact",
+                "impact_level": "high", "title_zh": "CES 2027 英特尔 Panther Lake", "title_en": "CES 2027 Keynote: Intel Panther Lake (18A AI PC) Official Launch",
+                "detail_zh": "pl", "detail_en": "pl", "source_title": "CES", "source_url": "https://www.ces.tech",
+            },
+        ]
+        out = catalysts._dedupe_events(events_in, pool_set={"NVDA", "GOOGL", "AMD", "INTC"}, held_set={"NVDA", "INTC"})
+        # NeurIPS (3 -> 1), AMD CES (2 -> 1), NVDA CES (1), INTC Lenovo (1), conf:ces27 merged with INTC? Wait: Lenovo vs Panther Lake should stay separate because they share no sub-subject tokens, Wait - is_static_conf=True!
+        titles = [e["title_en"] for e in out]
+        neurips = [e for e in out if "NeurIPS" in e["title_en"]]
+        amd_ces = [e for e in out if "AMD CES" in e["title_en"]]
+        nv_ces = [e for e in out if "NVIDIA Physical AI" in e["title_en"]]
+        self.assertEqual(len(neurips), 1)
+        self.assertEqual(neurips[0]["source_count"], 3)
+        self.assertIn("GOOGL", neurips[0]["affected_symbols"])
+        self.assertEqual(len(amd_ces), 1)
+        self.assertEqual(amd_ces[0]["source_count"], 2)
+        self.assertEqual(len(nv_ces), 1, f"Expected NVDA CES preserved, got {titles}")
+
+    def test_sec_routine_filings_filtered(self):
+        fake_sub = {
+            "filings": {
+                "recent": {
+                    "form": ["8-K", "8-K", "6-K", "8-K"],
+                    "filingDate": ["2026-12-05", "2026-12-05", "2026-12-05", "2026-12-05"],
+                    "accessionNumber": ["0001-26-000001", "0001-26-000002", "0001-26-000003", "0001-26-000004"],
+                    "primaryDocument": ["a.htm", "b.htm", "c.htm", "d.htm"],
+                    "items": ["8.01,9.01", "5.07", "", "1.01,5.02"],
+                }
+            }
+        }
+        class _Resp:
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self): return json.dumps(fake_sub).encode()
+
+        with mock.patch("urllib.request.urlopen", return_value=_Resp()):
+            rows = catalysts.fetch_sec_recent_filings("NVDA", {"NVDA": "0001045810"}, since_days=30, path=self.db)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["items"], ["1.01", "5.02"])
+
+    def test_clickbait_and_wrong_entity_rejected(self):
+        start, end = date(2026, 12, 6), date(2027, 1, 20)
+        cb = {"title": "Should You Buy Micron Stock Before Dec. 9?", "published": "2026-12-01", "source": "Finnhub", "url": "https://finnhub.io/1"}
+        obj = {"title_en": "Should You Buy Micron Before Dec. 9?", "title_zh": "12月9日前该买美光吗", "event_date": "2026-12-09", "date_quote": "Dec. 9"}
+        self.assertIsNone(catalysts._headline_vet(obj, cb, start, end, symbol_aliases=catalysts._company_aliases("MU", "Micron Technology")))
+
+        wrong = {"title": "Dec. 9 could be a huge day for Rivian investors", "published": "2026-12-01", "source": "Finnhub", "url": "https://finnhub.io/2"}
+        obj2 = {"title_en": "Rivian Dec. 9 event", "title_zh": "Rivian 12月9日事件", "event_date": "2026-12-09", "date_quote": "Dec. 9"}
+        self.assertIsNone(catalysts._headline_vet(obj2, wrong, start, end, symbol_aliases=catalysts._company_aliases("TSLA", "Tesla")))
+
+        # Short ticker ANT must NOT match 'important'
+        ant_bad = {"title": "An important policy update on December 15", "published": "2026-12-01", "source": "News", "url": "https://reuters.com/1"}
+        obj3 = {"title_en": "Important policy update", "title_zh": "重要政策更新", "event_date": "2026-12-15", "date_quote": "December 15"}
+        self.assertIsNone(catalysts._headline_vet(obj3, ant_bad, start, end, symbol_aliases=catalysts._company_aliases("ANT", "Anthropic")))
+
+        ok = {"title": "Micron buyback window opens December 9", "published": "2026-12-01", "source": "Reuters", "url": "https://reuters.com/mu"}
+        obj4 = {"title_en": "Micron buyback window opens", "title_zh": "美光回购窗口开启", "event_date": "2026-12-09", "date_quote": "December 9"}
+        self.assertIsNotNone(catalysts._headline_vet(obj4, ok, start, end, symbol_aliases=catalysts._company_aliases("MU", "Micron Technology")))
+
+    def test_generated_macro_schedule_and_clip_label(self):
+        gen = catalysts._generated_macro_schedule(date(2027, 4, 1), date(2027, 7, 1))
+        events_str = [(g["date"], g["event"]) for g in gen]
+        self.assertTrue(any("Monthly Options Expiration" in e for _, e in events_str))
+        self.assertTrue(any("Quadruple Witching" in e and d == "2027-06-18" for d, e in events_str))
+        self.assertTrue(any("SEC 13F" in e and d == "2027-05-17" for d, e in events_str))
+
+        clipped = catalysts._clip_label("Dec 6-12 (Sydney main site; Atlanta and Paris satellite sites expected)", 40)
+        self.assertLessEqual(len(clipped), 41)
+        self.assertTrue(clipped.endswith("…"))
+        self.assertFalse(clipped.endswith("Par…"))
+
+    def test_l3_claude_uses_injection_guard_and_low_quality_domain_filter(self):
+        claude_reply = {
+            "result": (
+                "=====EVENTS=====\n"
+                '{"symbol": "NVDA", "affected_symbols": ["NVDA"], "kind": "product", "event_date": "2026-11-20", '
+                '"date_precision": "exact", "date_label": "Nov 20", "impact_level": "high", '
+                '"title_zh": "NVDA 发布会", "title_en": "NVIDIA Developer Summit", '
+                '"detail_zh": "发布路线图", "detail_en": "Roadmap reveal", '
+                '"source_title": "NVIDIA", "source_url": "https://nvidia.com/gtc"}\n'
+                '{"symbol": "INTC", "affected_symbols": ["INTC"], "kind": "corporate", "event_date": "2026-11-21", '
+                '"date_precision": "exact", "date_label": "Nov 21", "impact_level": "medium", '
+                '"title_zh": "软文", "title_en": "PR fluff", '
+                '"detail_zh": "spam", "detail_en": "spam", '
+                '"source_title": "5WPR", "source_url": "https://www.5wpr.com/new/spam"}\n'
+                "=====END====="
+            )
+        }
+        with mock.patch.object(catalysts.pf, "get_state", return_value=FAKE_STATE), \
+             mock.patch("markets.briefs.find_claude", return_value="/usr/local/bin/claude"), \
+             mock.patch("markets.briefs.run_claude", return_value=claude_reply):
+            saved = catalysts.collect_l3_web(days=45, path=self.db, today=date(2026, 10, 30))
+        self.assertEqual(saved, 1)
+
+    def test_dismiss_undismiss_and_feed_cache(self):
+        with mock.patch.object(catalysts.pf, "get_state", return_value=FAKE_STATE), \
+             mock.patch.object(catalysts.events, "earnings_on", return_value=[]) as earn_mock, \
+             mock.patch.object(catalysts.events, "finnhub_earnings", return_value=[]), \
+             mock.patch.object(catalysts.events, "dividends_for", return_value=[]), \
+             mock.patch.object(catalysts.events, "splits_on", return_value=[]), \
+             mock.patch.object(catalysts.events, "econ_on", return_value=[]):
+            feed1 = catalysts.upcoming_feed(scope="all", days=8, symbols=["TSM"], include_bellwethers=True, path=self.db, today=date(2026, 12, 1))
+            calls_after_first = earn_mock.call_count
+            feed2 = catalysts.upcoming_feed(scope="all", days=8, symbols=["NVDA"], include_bellwethers=True, path=self.db, today=date(2026, 12, 1))
+            # Second per-symbol call hits short-TTL cache without calling events.earnings_on again
+            self.assertEqual(earn_mock.call_count, calls_after_first)
+
+            first_id = feed1["timeline"][0]["id"]
+            first_sig = feed1["timeline"][0]["event_sig"]
+            res_d = catalysts.dismiss_catalyst(first_id, first_sig, "test", path=self.db)
+            self.assertEqual(res_d["dismissed_count"], 1)
+
+            feed3 = catalysts.upcoming_feed(scope="all", days=8, symbols=["TSM"], include_bellwethers=True, path=self.db, today=date(2026, 12, 1))
+            self.assertEqual(feed3["summary"]["dismissed_count"], 1)
+            self.assertFalse(any(e["id"] == first_id for e in feed3["timeline"]))
+
+            catalysts.undismiss_catalyst(clear_all=True, path=self.db)
+            feed4 = catalysts.upcoming_feed(scope="all", days=8, symbols=["TSM"], include_bellwethers=True, path=self.db, today=date(2026, 12, 1))
+            self.assertEqual(feed4["summary"]["dismissed_count"], 0)
+            self.assertTrue(any(e["id"] == first_id for e in feed4["timeline"]))
+
+    def test_dismiss_routes_local_only(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from markets import api
+
+        app = FastAPI()
+        app.include_router(api.router)
+        local = TestClient(app, client=("127.0.0.1", 50000))
+        remote = TestClient(app, client=("198.51.100.7", 50000))
+        with mock.patch.object(catalysts, "dismiss_catalyst", return_value={"dismissed": "col:1", "dismissed_count": 1}), \
+             mock.patch.object(catalysts, "undismiss_catalyst", return_value={"dismissed_count": 0}):
+            self.assertEqual(local.post("/api/markets/catalysts/dismiss", json={"event_id": "col:1"}).status_code, 200)
+            self.assertEqual(local.post("/api/markets/catalysts/undismiss", json={"clear_all": True}).status_code, 200)
+            self.assertEqual(remote.post("/api/markets/catalysts/dismiss", json={"event_id": "col:1"}).status_code, 403)
 
 
 if __name__ == "__main__":

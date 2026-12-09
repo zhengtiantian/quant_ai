@@ -49,13 +49,12 @@ class FakeOid:
 
 
 class CheckTest(unittest.TestCase):
-    def client(self, signals_date):
+    def client(self, features_date):
         docs = {"news_articles": {"_id": FakeOid(NOW - timedelta(hours=1))},
                 "news_articles_company_matched_v2": {"_id": FakeOid(NOW - timedelta(hours=20))},
                 "stock_prices_history": {"timestamp": NOW - timedelta(days=1)},
                 "macro_indicators": {"date": "2026-10-22"},
-                "daily_symbol_features": {"trade_date": "2026-10-21"},
-                "daily_signals": {"trade_date": signals_date}}
+                "daily_symbol_features": {"trade_date": features_date}}
         db = {k: FakeColl(v) for k, v in docs.items()}
         return {"quant_data": db}
 
@@ -64,7 +63,7 @@ class CheckTest(unittest.TestCase):
         self.assertTrue(ok["ok"], ok["problems"])
         bad = ph.check(NOW, client=self.client("2026-07-17"))
         self.assertFalse(bad["ok"])
-        self.assertTrue(bad["problems"][0].startswith("signals:"))
+        self.assertTrue(bad["problems"][0].startswith("features:"))
         self.assertEqual(ph.latest()["problems"], bad["problems"])
 
     def test_unreachable_mongo_is_a_problem(self):
@@ -102,12 +101,10 @@ class CheckTest(unittest.TestCase):
 
         data_dir = tmp / "Data4T"
         (data_dir / "daily_advice").mkdir(parents=True)
-        (data_dir / "filing_changes").mkdir(parents=True)
         (data_dir / "market_snapshots" / "options").mkdir(parents=True)
         ts = NOW.timestamp()
         for f in [
             data_dir / "daily_advice" / "latest.json",
-            data_dir / "filing_changes" / "latest.json",
             data_dir / "market_snapshots" / "options" / "2026-10-21.parquet",
         ]:
             f.write_text("ok", encoding="utf-8")
@@ -128,10 +125,10 @@ class CheckTest(unittest.TestCase):
                 return (NOW - timedelta(minutes=2),)
             def fetchall(self):
                 if "task_instance" in self._q:
-                    return [("filing_changes", "risk_factor_changes", 1)]
+                    return [("drop_causes", "drop_causes", 1)]
                 if "dag_run" in self._q:
-                    return [("weekly_inst13f_holdings", NOW - timedelta(days=2)), ("weekly_model_training", NOW - timedelta(days=2))]
-                return [("filing_changes",)]
+                    return [("weekly_inst13f_holdings", NOW - timedelta(days=2))]
+                return [("drop_causes",)]
 
         class FakePG:
             def cursor(self): return FakeCursor()
@@ -151,7 +148,7 @@ class CheckTest(unittest.TestCase):
         self.assertTrue(any(p.startswith("airflow failures (24h):") for p in res["problems"]))
         self.assertTrue(any(p.startswith("airflow paused:") for p in res["problems"]))
         self.assertFalse(any(p.startswith("qdrant news_v1:") for p in res["problems"]))
-        self.assertFalse(any(p.startswith("daily advice:") for p in res["problems"]))
+        self.assertFalse(any(p.startswith("drop causes:") for p in res["problems"]))
 
 
 

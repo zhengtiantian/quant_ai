@@ -60,3 +60,25 @@ def test_every_chinese_display_field_also_goes_out_in_english():
     assert "description_en" not in out["system_daemons"][0]           # English text needs no copy
     assert all(c in tm.EN for c in tm.CATEGORIES)
     assert tm._english("实时盘中突发新闻采集 ➔ finnhub_news") == "Intraday breaking news ➔ finnhub_news"
+
+
+def test_tail_file_and_path_traversal_guard(tmp_path, monkeypatch):
+    log_file = tmp_path / "big.log"
+    lines = [f"line-{i}" for i in range(500)]
+    log_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    tail = task_monitor._tail_file(log_file, 15, chunk_size=64)
+    assert tail == lines[-15:]
+
+    logs_root = tmp_path / "airflow_logs"
+    logs_root.mkdir()
+    monkeypatch.setattr(task_monitor, "AIRFLOW_LOGS_DIR", logs_root)
+    bad = task_monitor.get_task_log(source="airflow", target_id="../../etc")
+    assert bad["status"] == "error"
+    assert "Invalid" in bad["message"]
+
+    res = task_monitor.get_task_monitor_status()
+    assert "data_health" in res
+    assert set(res["data_health"].keys()) >= {"qdrant", "url_retry", "backup"}
+    assert "qdrant_lag" in res["summary"]
+    assert "url_retry_backlog" in res["summary"]
+    assert "backup_ok" in res["summary"]

@@ -21,7 +21,6 @@ import numpy as np
 import requests
 from fastapi import Body, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
-from langchain_core.messages import HumanMessage
 from pydantic import BaseModel
 
 app = FastAPI(title="quant_ai")
@@ -40,7 +39,6 @@ ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY", "").strip()
 LOCAL_MODEL_NAME = os.getenv("LOCAL_MODEL_NAME", "qwen3.5-9b").strip()
 EMBED_MODEL = os.getenv("EMBED_MODEL", "text-embedding-nomic-embed-text-v1.5").strip()
 QUANT_API = os.getenv("QUANT_API", "http://quant_api:8081").strip()
-KNOWLEDGE_PATHS = os.getenv("KNOWLEDGE_PATHS", "/app/knowledge").strip()
 LM_STUDIO_URL = os.getenv("LM_STUDIO_URL", "http://host.docker.internal:1234/v1").strip()
 
 LOCAL_MONGO_URI = os.getenv(
@@ -141,159 +139,8 @@ def get_chat_llm(temperature: float = 0.2):
 
 
 # =====================================================
-# Vector Store: numpy cosine similarity + LM Studio embeddings
-# Falls back to keyword search if embeddings unavailable
-# =====================================================
-class SimpleVectorStore:
-    def __init__(self):
-        self.docs: list[dict] = []
-        self._embeddings: Optional[np.ndarray] = None
-        self.ready = False
-
-    def _embed_single(self, text: str) -> Optional[np.ndarray]:
-        try:
-            model_id = _resolve_model_id(EMBED_MODEL)
-            resp = requests.post(
-                f"{LM_STUDIO_URL}/embeddings",
-                json={"model": model_id, "input": text[:2000]},
-                headers=_LM_STUDIO_HEADERS,
-                timeout=15,
-            )
-            data = resp.json()
-            embedding = data["data"][0]["embedding"]
-            return np.array(embedding, dtype=np.float32)
-        except Exception as e:
-            print(f"[Embed] Error: {e}")
-        return None
-
-    def build(self, docs: list[dict]) -> bool:
-        self.docs = docs
-        embs = []
-        dim = None
-        for doc in docs:
-            e = self._embed_single(doc["text"])
-            if e is not None:
-                dim = len(e)
-            embs.append(e)
-
-        if dim is None:
-            print("[RAG] Embedding model unavailable — using keyword fallback")
-            return False
-
-        stacked = np.stack([e if e is not None else np.zeros(dim, np.float32) for e in embs])
-        norms = np.linalg.norm(stacked, axis=1, keepdims=True)
-        norms = np.where(norms == 0, 1.0, norms)
-        self._embeddings = stacked / norms
-        self.ready = True
-        print(f"[RAG] Vector store ready: {len(docs)} docs, dim={dim}, model={EMBED_MODEL}")
-        return True
-
-    def search(self, query: str, top_k: int = 4) -> list[dict]:
-        q = self._embed_single(query)
-        if q is None or self._embeddings is None:
-            return []
-        q_norm = q / (np.linalg.norm(q) or 1.0)
-        scores = self._embeddings @ q_norm
-        idx = np.argsort(scores)[::-1][:top_k]
-        return [
-            {"text": self.docs[i]["text"], "source": self.docs[i]["source"], "score": float(scores[i])}
-            for i in idx
-        ]
-
-
-_vs = SimpleVectorStore()
-_vs_loaded = False
-
-
-def _load_knowledge_docs() -> list[dict]:
-    docs = []
-    allowed = {".md", ".txt", ".json", ".yaml", ".yml"}
-    for base in [p.strip() for p in KNOWLEDGE_PATHS.split(",") if p.strip()]:
-        p = Path(base)
-        if not p.exists():
-            continue
-        for f in sorted(p.rglob("*")):
-            if f.is_file() and f.suffix.lower() in allowed:
-                try:
-                    text = f.read_text(encoding="utf-8", errors="ignore").strip()
-                    if text:
-                        docs.append({"text": text[:6000], "source": f.name})
-                except Exception:
-                    pass
-    print(f"[RAG] Loaded {len(docs)} knowledge docs")
-    return docs
-
-
-def _ensure_vs():
-    global _vs_loaded
-    if _vs_loaded:
-        return
-    _vs_loaded = True
-    docs = _load_knowledge_docs()
-    if docs:
-        _vs.build(docs)
-
-
-def retrieve_context(query: str, top_k: int = 4) -> str:
-    _ensure_vs()
-    if _vs.ready:
-        results = _vs.search(query, top_k=top_k)
-    else:
-        # keyword fallback when embedding model is unavailable
-        docs = _load_knowledge_docs()
-        q_toks = set(re.findall(r"[a-zA-Z0-9_]+", query.lower()))
-        scored = []
-        for d in docs:
-            overlap = len(q_toks & set(re.findall(r"[a-zA-Z0-9_]+", d["text"].lower())))
-            if overlap > 0:
-                scored.append((overlap, d))
-        scored.sort(key=lambda x: x[0], reverse=True)
-        results = [d for _, d in scored[:top_k]]
-
-    if not results:
-        return "No relevant knowledge found."
-    return "\n\n---\n\n".join(f"[{r['source']}]\n{r['text'][:1200]}" for r in results)
-
-
-# =====================================================
-# Live data helpers (used to enrich prompts with real-time context)
-# =====================================================
-def fetch_latest_signals(limit: int = 10) -> str:
-    try:
-        resp = requests.get(f"{QUANT_API}/api/signals/latest", params={"limit": limit},
-                            timeout=5, headers=_service_headers())
-        data = resp.json()
-        signals = data.get("signals", data) if isinstance(data, dict) else data
-        return json.dumps(signals[:limit], ensure_ascii=False, default=str)
-    except Exception as e:
-        return f"Error fetching signals: {e}"
-
-
-def fetch_positions() -> str:
-    try:
-        resp = requests.get(f"{QUANT_API}/api/positions", timeout=5,
-                            headers=_service_headers())
-        return json.dumps(resp.json(), ensure_ascii=False, default=str)
-    except Exception as e:
-        return f"Error fetching positions: {e}"
-
-
-def fetch_performance() -> str:
-    try:
-        resp = requests.get(f"{QUANT_API}/api/performance", timeout=5,
-                            headers=_service_headers())
-        return json.dumps(resp.json(), ensure_ascii=False, default=str)
-    except Exception as e:
-        return f"Error fetching performance: {e}"
-
-
-# =====================================================
 # Request models
 # =====================================================
-class QueryRequest(BaseModel):
-    question: str
-
-
 class AgentRequest(BaseModel):
     question: str = ""
     max_steps: int = 5
@@ -327,8 +174,6 @@ class NewsQueryRequest(BaseModel):
 # =====================================================
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    # Build the RAG vector store off the event loop so startup does not block.
-    asyncio.get_running_loop().run_in_executor(None, _ensure_vs)
     # R.3: preload the reranker when NEWS_RERANK=1, so the first /api/ask/news is not slow.
     from news_rag import warm_up_reranker
     asyncio.get_running_loop().run_in_executor(None, warm_up_reranker)
@@ -357,44 +202,7 @@ def health():
         "status": "ok",
         "model": LOCAL_MODEL_NAME,
         "embed_model": EMBED_MODEL,
-        "vector_store_ready": _vs.ready,
-        "knowledge_docs": len(_vs.docs),
     }
-
-
-def _ask_docs_impl(request: QueryRequest):
-    """RAG-augmented Q&A over the 4 platform architecture markdown files in knowledge/."""
-    from langchain_core.messages import AIMessage
-
-    try:
-        start = time.time()
-        context = retrieve_context(request.question, top_k=3)
-        prompt = (
-            "You are a quant research assistant for an AI-driven equity signal platform.\n\n"
-            f"Knowledge context:\n{context}\n\n"
-            f"Question: {request.question}"
-        )
-        llm = get_chat_llm(temperature=0.7)
-        msgs = [HumanMessage(content=prompt)]
-        if "qwen" in str(getattr(llm, "model_name", getattr(llm, "model", ""))).lower():
-            msgs.append(AIMessage(content="<think>\n\n</think>\n\n"))
-        answer = llm.invoke(msgs).content.strip()
-        return {"answer": answer, "elapsed_s": round(time.time() - start, 2)}
-    except Exception as e:
-        traceback.print_exc()
-        return {"error": str(e)}
-
-
-@app.post("/api/ask/docs")
-def ask_docs(request: QueryRequest):
-    """Q&A over the static markdown platform docs in knowledge/ (distinct from /api/ask/news)."""
-    return _ask_docs_impl(request)
-
-
-@app.post("/api/ask")
-def ask(request: QueryRequest):
-    """Deprecated alias for /api/ask/docs (platform docs only; use /api/ask/news for news RAG)."""
-    return _ask_docs_impl(request)
 
 
 @app.post("/api/ask/news")

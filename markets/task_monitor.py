@@ -239,9 +239,9 @@ def _get_dag_display_meta(dag_id: str) -> Dict[str, str]:
     """Provide user-friendly Chinese names and categories for Airflow DAGs."""
     mapping = {
         "daily_signal_pipeline": {
-            "name": "每日量化信号主管道 (EOD Signals)",
-            "category": "量化主管道",
-            "desc": "收盘宏观/新闻指标聚合，特征工程，多因子打分与仓位风控决策",
+            "name": "每日行情与特征主管道 (EOD Pipeline)",
+            "category": "数据主管道",
+            "desc": "收盘行情、宏观与新闻特征聚合，及入库质量检查",
         },
         "backfill_1_collect_and_match": {
             "name": "GDELT 新闻抓取与 SLM 匹配",
@@ -267,11 +267,6 @@ def _get_dag_display_meta(dag_id: str) -> Dict[str, str]:
             "name": "散户与社交情绪监控",
             "category": "实时盘中监控",
             "desc": "美股主流散户社区情绪指数与热度异动采集",
-        },
-        "weekly_model_training": {
-            "name": "AI 预测模型周度再训练",
-            "category": "模型每周训练",
-            "desc": "每周日自动化重新训练LightGBM多因子回归模型与MLflow版本记录",
         },
         "weekly_inst13f_holdings": {
             "name": "机构 13F 持仓季报更新",
@@ -303,10 +298,10 @@ def _get_dag_display_meta(dag_id: str) -> Dict[str, str]:
             "category": "数据采集与匹配",
             "desc": "每小时 20 分增量抓取全球 GDELT GKG 新闻并通过 SLM 模型完成公司实体匹配",
         },
-        "daily_advice": {
-            "name": "持仓盘中/收盘 AI 操作建议 (Daily Advice)",
-            "category": "量化主管道",
-            "desc": "交易日 13:30 / 17:30 / 21:30 UTC 为当前持仓生成模型动作评估建议",
+        "drop_causes": {
+            "name": "持仓大跌归因与宏观基线 (Drop Causes)",
+            "category": "数据处理与特征",
+            "desc": "交易日 08:30 / 12:30 / 16:30 NY 为大跌持仓生成新闻归因并更新 60 日宏观基线",
         },
         "market_snapshots": {
             "name": "期权与分析师评级收盘快照",
@@ -621,18 +616,6 @@ def _get_system_daemons() -> List[Dict[str, Any]]:
             "log_path": None,
         },
         {
-            "id": "quant_mlflow",
-            "name": "MLflow 实验与模型追踪",
-            "type": "Docker 容器",
-            "label": "mlflow",
-            "port": 15050,
-            "is_port_open": _is_port_open(15050),
-            "pid": None,
-            "status": "running" if _is_port_open(15050) else "stopped",
-            "description": "记录周度模型训练指标与模型注册表",
-            "log_path": None,
-        },
-        {
             "id": "quant_ui",
             "name": "Quant UI 前端交互面板",
             "type": "Docker 容器",
@@ -789,12 +772,108 @@ def _add_english(obj: Any) -> Any:
     return obj
 
 
+def _get_data_health() -> Dict[str, Any]:
+    """Lightweight data-layer health summary: Qdrant sync lag, url_retry backlog, and markets.db backup."""
+    from . import backup, pipeline_health
+
+    qdrant_points: Optional[int] = None
+    mongo_matched: Optional[int] = None
+    qdrant_lag: Optional[int] = None
+    url_retry_backlog: Optional[int] = None
+    qdrant_err: Optional[str] = None
+    mongo_err: Optional[str] = None
+
+    # 1. Qdrant collection points
+    try:
+        import urllib.request
+
+        url = f"{pipeline_health.QDRANT_URL.rstrip('/')}/collections/news_v1"
+        with urllib.request.urlopen(url, timeout=1.5) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        qdrant_points = (payload.get("result") or {}).get("points_count")
+    except Exception as e:  # noqa: BLE001
+        qdrant_err = f"{type(e).__name__}: {e}"
+
+    # 2. Mongo matched count + url_retry_queue backlog
+    try:
+        from pymongo import MongoClient
+
+        uri = pipeline_health._mongo_uri()
+        if uri:
+            client = MongoClient(uri, serverSelectionTimeoutMS=1500, socketTimeoutMS=1500)
+            try:
+                db = client["quant_data"]
+                mongo_matched = db["news_articles_company_matched_v2"].estimated_document_count()
+                url_retry_backlog = db["url_retry_queue"].estimated_document_count()
+            finally:
+                client.close()
+        else:
+            mongo_err = "mongo_uri_unset"
+    except Exception as e:  # noqa: BLE001
+        mongo_err = f"{type(e).__name__}: {e}"
+
+    if qdrant_points is not None and mongo_matched is not None:
+        qdrant_lag = max(0, int(mongo_matched) - int(qdrant_points))
+
+    # 3. Google Drive backup status for markets.db
+    try:
+        bk = backup.status()
+    except Exception as e:  # noqa: BLE001
+        bk = {"ok": False, "error": f"{type(e).__name__}: {e}"}
+
+    return {
+        "qdrant": {
+            "points": qdrant_points,
+            "mongo_matched": mongo_matched,
+            "lag": qdrant_lag,
+            "ok": qdrant_err is None and qdrant_points is not None,
+            "error": qdrant_err or mongo_err,
+        },
+        "url_retry": {
+            "backlog": url_retry_backlog,
+            "ok": mongo_err is None and url_retry_backlog is not None,
+            "error": mongo_err,
+        },
+        "backup": {
+            "ok": bool(bk.get("ok")),
+            "last_at": bk.get("last_at") or bk.get("last_success_at"),
+            "last_iso": bk.get("last_iso"),
+            "dir_mounted": bk.get("dir_mounted"),
+            "error": bk.get("error"),
+        },
+    }
+
+
+def _tail_file(target_file: Path, max_lines: int, chunk_size: int = 8192) -> List[str]:
+    """Read the last `max_lines` of a UTF-8 file by seeking from EOF in chunks (O(max_lines) memory)."""
+    if max_lines <= 0:
+        return []
+    with target_file.open("rb") as f:
+        f.seek(0, os.SEEK_END)
+        pos = f.tell()
+        if pos == 0:
+            return []
+        chunks: List[bytes] = []
+        newlines = 0
+        while pos > 0 and newlines <= max_lines:
+            read_size = min(chunk_size, pos)
+            pos -= read_size
+            f.seek(pos, os.SEEK_SET)
+            buf = f.read(read_size)
+            chunks.append(buf)
+            newlines += buf.count(b"\n")
+        raw = b"".join(reversed(chunks))
+    lines = raw.decode("utf-8", errors="replace").splitlines()
+    return lines[-max_lines:]
+
+
 def get_task_monitor_status() -> Dict[str, Any]:
     """Unified entrypoint: collects full monitor state across all systems."""
     now = datetime.datetime.now(datetime.timezone.utc)
     airflow_info = _get_airflow_data()
     job_agent_info = _get_job_agent_info()
     daemons = _get_system_daemons()
+    data_health = _get_data_health()
 
     # Combine running tasks (avoid duplicating Airflow-driven job_agent_* tasks)
     running_tasks = list(airflow_info["running_tasks"])
@@ -826,7 +905,11 @@ def get_task_monitor_status() -> Dict[str, Any]:
             "active_dags": active_dags,
             "job_agent_online": job_agent_info["is_online"],
             "scheduler_running": any(d["id"] == "airflow_scheduler" and d["status"] == "running" for d in daemons),
+            "qdrant_lag": data_health["qdrant"]["lag"],
+            "url_retry_backlog": data_health["url_retry"]["backlog"],
+            "backup_ok": data_health["backup"]["ok"],
         },
+        "data_health": data_health,
         "running_tasks": running_tasks,
         "job_agent": job_agent_info,
         "airflow_dags": airflow_info["dags"],
@@ -861,19 +944,31 @@ def get_task_log(
     elif source == "disk_watch":
         target_file = DISK_WATCH_LOG
     elif source == "airflow":
+        base_dir = AIRFLOW_LOGS_DIR.resolve()
         dag_id = target_id
-        dag_dir = AIRFLOW_LOGS_DIR / f"dag_id={dag_id}"
+        def _bad_seg(s: Optional[str]) -> bool:
+            return bool(s) and ("/" in s or "\\" in s or ".." in s)
+
+        if _bad_seg(dag_id) or _bad_seg(run_id) or _bad_seg(task_id):
+            return {"status": "error", "message": "Invalid log path segment", "lines": [], "path": None}
+        dag_dir = (AIRFLOW_LOGS_DIR / f"dag_id={dag_id}").resolve()
+        if not dag_dir.is_relative_to(base_dir):
+            return {"status": "error", "message": "Invalid dag_id path", "lines": [], "path": None}
         if dag_dir.exists():
             # If specific run and task are provided
             if run_id and task_id:
-                task_dir = dag_dir / f"run_id={run_id}" / f"task_id={task_id}"
+                task_dir = (dag_dir / f"run_id={run_id}" / f"task_id={task_id}").resolve()
+                if not task_dir.is_relative_to(base_dir):
+                    return {"status": "error", "message": "Invalid run_id/task_id path", "lines": [], "path": None}
                 if task_dir.exists():
                     attempts = list(task_dir.glob("attempt=*.log"))
                     if attempts:
                         target_file = max(attempts, key=lambda p: int(p.stem.split("=")[-1]))
             # If only run_id is provided, find latest updated task log
             elif run_id:
-                run_dir = dag_dir / f"run_id={run_id}"
+                run_dir = (dag_dir / f"run_id={run_id}").resolve()
+                if not run_dir.is_relative_to(base_dir):
+                    return {"status": "error", "message": "Invalid run_id path", "lines": [], "path": None}
                 if run_dir.exists():
                     logs = list(run_dir.glob("task_id=*/attempt=*.log"))
                     if logs:
@@ -897,8 +992,7 @@ def get_task_log(
         }
 
     try:
-        raw_lines = target_file.read_text(encoding="utf-8", errors="replace").splitlines()
-        tail = raw_lines[-lines:]
+        tail = _tail_file(target_file, lines)
         return {
             "status": "success",
             "source": source,
@@ -906,7 +1000,6 @@ def get_task_log(
             "run_id": run_id,
             "task_id": task_id,
             "path": str(target_file),
-            "total_lines": len(raw_lines),
             "lines_returned": len(tail),
             "log": "\n".join(tail),
         }

@@ -1054,7 +1054,7 @@ def title_names(title: str, symbol: str, company: str) -> bool:
 
 def sync_news(path: Optional[Path] = None, followed: Optional[List[str]] = None) -> Dict[str, Any]:
     from bson import ObjectId
-    from .advisor import _db
+    from .news_store import get_db as _db
     db = _db()
     last, _ = _kv_get("news:last_id", path)
     q: Dict[str, Any] = {"_id": {"$gt": ObjectId(last)}} if last else \

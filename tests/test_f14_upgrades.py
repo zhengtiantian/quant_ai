@@ -89,8 +89,6 @@ class DevilsAdvocateF14Test(unittest.TestCase):
             "state": {"holdings": [], "watchlist": [{"symbol": "BBB", "quote": {"price": 50.0, "name": "Bee"}}], "cash": 5000.0},
             "news_fn": lambda s: [],
             "judgment_fn": lambda s: None,
-            "release_fn": lambda s: None,
-            "filing_fn": lambda s: None,
             "analysts_fn": lambda s, since, p: [],
             "market_fn": lambda: {"tighten_buys": True, "vix_level": 26.2, "sox_1d_pct": -4.1, "severity": "critical", "headline_en": "Panic"},
         }
@@ -132,8 +130,6 @@ class DevilsAdvocateF14Test(unittest.TestCase):
             "state": {"holdings": [], "watchlist": [{"symbol": "BBB", "quote": {"price": 50.0, "name": "Bee"}}], "cash": 5000.0},
             "news_fn": lambda s: [],
             "judgment_fn": lambda s: None,
-            "release_fn": lambda s: None,
-            "filing_fn": lambda s: None,
             "analysts_fn": lambda s, since, p: [],
             "market_fn": lambda: {"tighten_buys": False},
         }

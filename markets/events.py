@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 from zoneinfo import ZoneInfo
 
-from . import portfolio as pf
+from . import portfolio as pf, us_calendar
 
 NEW_YORK = ZoneInfo("America/New_York")
 EARNINGS_URL = "https://api.nasdaq.com/api/calendar/earnings?date={d}"
@@ -26,6 +26,11 @@ ECON_URL = "https://api.nasdaq.com/api/calendar/economicevents?date={d}"
 OPTIONS_URL = ("https://api.nasdaq.com/api/quote/{sym}/option-chain?assetclass=stocks&limit=200&fromdate={start}"
                "&todate={end}&excode=oprac&callput=callput&money=at&type=all")
 CALENDAR_TTL = 6 * 3600
+FAR_CALENDAR_TTL = 24 * 3600
+IMPLIED_CACHE_TTL = 4 * 3600
+IMPLIED_STALE_TTL = 24 * 3600
+CACHE_RETENTION_SEC = 7 * 86400
+_last_cache_prune = 0.0
 
 # symbol -> (name, group): the group tells the brief which chain a move travels along.
 BELLWETHERS = {
@@ -65,9 +70,14 @@ def _cache(path: Optional[Path], key: str, fetch, ttl: float = CALENDAR_TTL) -> 
         if row:
             return json.loads(row["data"])
         raise
+    global _last_cache_prune
+    now = time.time()
     conn = pf._conn(path)
     try:
-        conn.execute("INSERT OR REPLACE INTO calendar_cache(key, data, fetched_at) VALUES (?, ?, ?)", (key, json.dumps(data), time.time()))
+        conn.execute("INSERT OR REPLACE INTO calendar_cache(key, data, fetched_at) VALUES (?, ?, ?)", (key, json.dumps(data), now))
+        if now - _last_cache_prune >= 3600:
+            _last_cache_prune = now
+            conn.execute("DELETE FROM calendar_cache WHERE fetched_at < ?", (now - CACHE_RETENTION_SEC,))
         conn.commit()
     finally:
         conn.close()
@@ -75,16 +85,18 @@ def _cache(path: Optional[Path], key: str, fetch, ttl: float = CALENDAR_TTL) -> 
 
 
 def trading_days(start: date, n: int) -> List[date]:
-    """The next n weekdays from start (inclusive); no holiday calendar."""
+    """The next n US trading days from start (inclusive), skipping weekends and US market holidays."""
     out, d = [], start
     while len(out) < n:
-        if d.weekday() < 5:
+        if us_calendar.is_trading_day(d):
             out.append(d)
         d += timedelta(days=1)
     return out
 
 
 def earnings_on(d: date, path: Optional[Path] = None) -> List[Dict[str, Any]]:
+    ttl = FAR_CALENDAR_TTL if d > datetime.now(NEW_YORK).date() + timedelta(days=7) else CALENDAR_TTL
+
     def fetch():
         rows = ((pf._get_json(EARNINGS_URL.format(d=d.isoformat())).get("data") or {}).get("rows")) or []
         return [{"symbol": r.get("symbol"), "name": r.get("name"),
@@ -92,27 +104,69 @@ def earnings_on(d: date, path: Optional[Path] = None) -> List[Dict[str, Any]]:
                  "eps_forecast": pf._money(r.get("epsForecast")), "estimates": r.get("noOfEsts"),
                  "eps_last_year": pf._money(r.get("lastYearEPS")), "fiscal_quarter": r.get("fiscalQuarterEnding"),
                  "market_cap": r.get("marketCap")} for r in rows]
-    return _cache(path, f"earnings:{d.isoformat()}", fetch)
+    return _cache(path, f"earnings:{d.isoformat()}", fetch, ttl=ttl)
 
 
 def econ_on(d: date, path: Optional[Path] = None) -> List[Dict[str, Any]]:
     # Nasdaq's economic calendar lists under ?date=D the releases of the day before: Wednesday's
     # MBA data under Thursday, Thursday's jobless claims under Friday, Friday's payrolls under
     # Saturday (checked 2026-10-02..11-06). So day d is asked for as d + 1 (2026-11-02).
+    ttl = FAR_CALENDAR_TTL if d > datetime.now(NEW_YORK).date() + timedelta(days=7) else CALENDAR_TTL
+
     def fetch():
         rows = ((pf._get_json(ECON_URL.format(d=(d + timedelta(days=1)).isoformat())).get("data") or {}).get("rows")) or []
         clean = lambda v: (str(v or "").replace("&nbsp;", "").strip() or None)
         return [{"gmt": r.get("gmt"), "country": r.get("country"), "event": r.get("eventName"),
                  "consensus": clean(r.get("consensus")), "previous": clean(r.get("previous")), "actual": clean(r.get("actual"))}
                 for r in rows]
-    return _cache(path, f"econ1:{d.isoformat()}", fetch)   # new key: entries cached under the old one are a day off
+    return _cache(path, f"econ1:{d.isoformat()}", fetch, ttl=ttl)   # new key: entries cached under the old one are a day off
 
 
-def implied_move(symbol: str, on: date, price: Optional[float]) -> Optional[Dict[str, Any]]:
-    """At-the-money straddle of the first expiry on or after `on`, as a % of the price."""
+def _ensure_implied_schema(conn) -> None:
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS implied_moves ("
+        "symbol TEXT NOT NULL, report_date TEXT NOT NULL, payload TEXT NOT NULL, fetched_at REAL NOT NULL, "
+        "PRIMARY KEY (symbol, report_date))"
+    )
+
+
+def implied_move(symbol: str, on: date, price: Optional[float], path: Optional[Path] = None) -> Optional[Dict[str, Any]]:
+    """At-the-money straddle of the first expiry on or after `on`, cached in SQLite implied_moves."""
     if not price:
         return None
-    d = pf._get_json(OPTIONS_URL.format(sym=symbol, start=on.isoformat(), end=(on + timedelta(days=14)).isoformat()))
+    sym = str(symbol).upper()
+    rep_iso = on.isoformat()
+    cached_row = None
+    now = time.time()
+    try:
+        conn = pf._conn(path)
+        try:
+            _ensure_implied_schema(conn)
+            cached_row = conn.execute(
+                "SELECT payload, fetched_at FROM implied_moves WHERE symbol = ? AND report_date = ?",
+                (sym, rep_iso),
+            ).fetchone()
+        finally:
+            conn.close()
+    except Exception:  # noqa: BLE001
+        cached_row = None
+
+    if cached_row and now - float(cached_row["fetched_at"]) < IMPLIED_CACHE_TTL:
+        data = json.loads(cached_row["payload"])
+        if data.get("straddle") is not None:
+            data["implied_move_pct"] = round(float(data["straddle"]) / float(price) * 100, 1)
+        return data
+
+    try:
+        d = pf._get_json(OPTIONS_URL.format(sym=sym, start=rep_iso, end=(on + timedelta(days=14)).isoformat()))
+    except Exception:  # noqa: BLE001
+        if cached_row and now - float(cached_row["fetched_at"]) < IMPLIED_STALE_TTL:
+            data = json.loads(cached_row["payload"])
+            if data.get("straddle") is not None:
+                data["implied_move_pct"] = round(float(data["straddle"]) / float(price) * 100, 1)
+            return data
+        return None
+
     rows = ((d.get("data") or {}).get("table") or {}).get("rows") or []
     groups: Dict[str, List[Dict[str, Any]]] = {}
     current = None
@@ -129,8 +183,22 @@ def implied_move(symbol: str, on: date, price: Optional[float]) -> Optional[Dict
             return (bid + ask) / 2 if bid and ask and ask >= bid else last
         c, p = mid("c"), mid("p")
         if c and p:
-            return {"expiry": expiry, "strike": pf._money(best["strike"]), "straddle": round(c + p, 2),
-                    "implied_move_pct": round((c + p) / price * 100, 1)}
+            res = {"expiry": expiry, "strike": pf._money(best["strike"]), "straddle": round(c + p, 2),
+                   "implied_move_pct": round((c + p) / price * 100, 1)}
+            try:
+                conn = pf._conn(path)
+                try:
+                    _ensure_implied_schema(conn)
+                    conn.execute(
+                        "INSERT OR REPLACE INTO implied_moves(symbol, report_date, payload, fetched_at) VALUES (?, ?, ?, ?)",
+                        (sym, rep_iso, json.dumps(res), now),
+                    )
+                    conn.commit()
+                finally:
+                    conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+            return res
     return None
 
 
@@ -324,13 +392,23 @@ def splits_on(d: date, path: Optional[Path] = None) -> List[Dict[str, Any]]:
 # ---------------------------------------------------------------- flash triggers
 
 def big_moves(path: Optional[Path] = None, threshold: float = FLASH_THRESHOLD) -> List[Dict[str, Any]]:
-    """Bellwethers moving `threshold` % or more against the regular close in pre-market or
-    after hours, from fresh Nasdaq quotes."""
+    """Bellwethers moving `threshold` % or more against the regular close in overnight, pre-market
+    or after hours, from fresh Nasdaq/CNBC quotes (verifying price != regular_price to guard against
+    stale session_change_pct right at 04:00 ET transitions)."""
     quotes = pf.get_quotes(list(BELLWETHERS), path=path, ttl_by_symbol={s: FLASH_CHECK_EVERY - 30 for s in BELLWETHERS})
     out = []
     for sym, q in quotes.items():
+        if q.get("session") not in ("overnight", "pre", "post") or q.get("stale"):
+            continue
         move = q.get("session_change_pct")
-        if q.get("session") in ("pre", "post") and move is not None and not q.get("stale") and abs(move) >= threshold:
+        price, reg = q.get("price"), q.get("regular_price")
+        if price is not None and reg is not None and reg > 0:
+            real_move = (price / reg - 1.0) * 100.0
+            if abs(real_move) < threshold:
+                continue
+            if move is None or abs(move - real_move) > 1.0:
+                move = real_move
+        if move is not None and abs(move) >= threshold:
             out.append({"symbol": sym, "name": BELLWETHERS[sym][0], "group": BELLWETHERS[sym][1], "session": q["session"],
-                        "price": q.get("price"), "regular_close": q.get("regular_price"), "move_pct": round(move, 2)})
+                        "price": price, "regular_close": reg, "move_pct": round(move, 2)})
     return sorted(out, key=lambda m: -abs(m["move_pct"]))
