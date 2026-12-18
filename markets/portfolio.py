@@ -16,6 +16,7 @@ extended-hours prices; Yahoo answered 429 when this was built (2026-10-20).
 Storage is SQLite on the host (markets/config.py), so none of this needs Docker running.
 """
 
+import http.client
 import json
 import re
 import sqlite3
@@ -756,6 +757,10 @@ REQUEST_DEADLINE = 20       # seconds for the whole request
 # NASDAQ_BLOCK_SECONDS so the block is not fed; quotes come from CNBC meanwhile (fetch_quotes_cnbc).
 NASDAQ_HOST = "api.nasdaq.com"
 NASDAQ_BLOCK_SECONDS = 600
+# On 2026-12-17 Nasdaq stopped answering instead of refusing: HTTP/2 resets and read timeouts. Every
+# regular-session round waited 20-40 s on it before CNBC answered in 0.2 s, and the page sat on
+# "Updating quotes…". A timeout or dropped connection now pauses Nasdaq too, for NASDAQ_STALL_SECONDS.
+NASDAQ_STALL_SECONDS = 1800
 _nasdaq_block = {"until": 0.0}
 
 
@@ -773,24 +778,29 @@ def _get_json(url: str) -> Dict[str, Any]:
     pieces against a wall-clock deadline instead."""
     nasdaq = urllib.parse.urlsplit(url).hostname == NASDAQ_HOST
     if nasdaq and nasdaq_blocked():
-        raise NasdaqBlocked("Nasdaq refused this client (HTTP 403); paused")
+        raise NasdaqBlocked("Nasdaq paused (refused or not answering this client)")
     req = urllib.request.Request(url, headers=HEADERS)
     deadline = time.monotonic() + REQUEST_DEADLINE
     try:
         resp = urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT)
+        with resp:
+            parts = []
+            while True:
+                if time.monotonic() > deadline:
+                    raise TimeoutError(f"no complete reply within {REQUEST_DEADLINE}s")
+                chunk = resp.read1(65536)
+                if not chunk:
+                    break
+                parts.append(chunk)
     except urllib.error.HTTPError as e:
         if nasdaq and e.code == 403:
             _nasdaq_block["until"] = time.time() + NASDAQ_BLOCK_SECONDS
         raise
-    with resp:
-        parts = []
-        while True:
-            if time.monotonic() > deadline:
-                raise TimeoutError(f"no complete reply within {REQUEST_DEADLINE}s")
-            chunk = resp.read1(65536)
-            if not chunk:
-                break
-            parts.append(chunk)
+    except (OSError, http.client.HTTPException):
+        # timeouts, resets and refused connections (URLError is an OSError); other HTTP errors are verdicts
+        if nasdaq:
+            _nasdaq_block["until"] = time.time() + NASDAQ_STALL_SECONDS
+        raise
     return json.loads(b"".join(parts))
 
 
@@ -1346,7 +1356,7 @@ def _get_quotes_raw(symbols: List[str], force: bool = False, path: Optional[Path
             if alt.get(s):
                 by_sym[s] = (s, alt[s], None)
             else:
-                prev_err = (by_sym.get(s) or (s, None, "Nasdaq paused after HTTP 403"))[2]
+                prev_err = (by_sym.get(s) or (s, None, "Nasdaq paused"))[2]
                 by_sym[s] = (s, None, "; ".join(x for x in (prev_err, alt_err) if x) or None)
         results = list(by_sym.values())
     conn = _conn(path)

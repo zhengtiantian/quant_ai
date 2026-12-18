@@ -746,3 +746,41 @@ class ChartCacheLockResilienceTest(unittest.TestCase):
                 res = pf.get_chart("NVDA", "1d", path=db_path)
             self.assertFalse(res["cached"])
             self.assertEqual(res["candles"], candles)
+
+
+class NasdaqStallTest(unittest.TestCase):
+    """2026-12-17: Nasdaq let requests hang instead of refusing them; a timeout or dropped connection
+    pauses it like a 403 does, so a refresh round goes straight to CNBC."""
+    URL = "https://api.nasdaq.com/api/quote/NVDA/info?assetclass=stocks"
+
+    def setUp(self):
+        pf._nasdaq_block["until"] = 0.0
+        self.addCleanup(pf._nasdaq_block.update, until=0.0)
+
+    def test_a_timeout_pauses_nasdaq_and_the_next_request_is_not_sent(self):
+        import urllib.error
+        for err in (TimeoutError("The read operation timed out"), urllib.error.URLError("reset"),
+                    ConnectionResetError("reset")):
+            pf._nasdaq_block["until"] = 0.0
+            with mock.patch("urllib.request.urlopen", side_effect=err) as op:
+                with self.assertRaises(type(err)):
+                    pf._get_json(self.URL)
+                self.assertTrue(pf.nasdaq_blocked())
+                self.assertGreater(pf._nasdaq_block["until"] - __import__("time").time(), pf.NASDAQ_BLOCK_SECONDS)
+                with self.assertRaises(pf.NasdaqBlocked):
+                    pf._get_json(self.URL)
+                self.assertEqual(op.call_count, 1)
+
+    def test_a_not_found_is_an_answer_not_a_stall(self):
+        import urllib.error
+        err = urllib.error.HTTPError(self.URL, 404, "Not Found", {}, None)
+        with mock.patch("urllib.request.urlopen", side_effect=err):
+            with self.assertRaises(urllib.error.HTTPError):
+                pf._get_json(self.URL)
+        self.assertFalse(pf.nasdaq_blocked())
+
+    def test_a_cnbc_timeout_does_not_pause_nasdaq(self):
+        with mock.patch("urllib.request.urlopen", side_effect=TimeoutError("slow")):
+            with self.assertRaises(TimeoutError):
+                pf._get_json("https://quote.cnbc.com/quote-html-webservice/restQuote/symbolType/symbol?symbols=NVDA")
+        self.assertFalse(pf.nasdaq_blocked())
