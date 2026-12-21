@@ -216,10 +216,11 @@ def portfolio_lot_advice(symbol: str = "", buy_price: str = ""):
 
 
 @router.get("/portfolio/chart")
-def portfolio_chart(symbol: str = "", range: str = "1d"):  # noqa: A002 - the page's parameter name
+def portfolio_chart(symbol: str = "", range: str = "1d", interval: str = ""):  # noqa: A002 - the page's parameter name
     try:
         portfolio.init_db()
-        return {"status": "success", **portfolio.get_chart(symbol, range)}
+        # The page: an expired chart comes back at once (refreshing) and the page asks again shortly.
+        return {"status": "success", **portfolio.get_chart(symbol, range, interval=interval or None, stale_ok=True)}
     except ValueError as e:
         return _error(e, 400)
     except Exception as e:  # noqa: BLE001

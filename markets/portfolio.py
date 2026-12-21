@@ -761,7 +761,11 @@ NASDAQ_BLOCK_SECONDS = 600
 # regular-session round waited 20-40 s on it before CNBC answered in 0.2 s, and the page sat on
 # "Updating quotes…". A timeout or dropped connection now pauses Nasdaq too, for NASDAQ_STALL_SECONDS.
 NASDAQ_STALL_SECONDS = 1800
-_nasdaq_block = {"until": 0.0}
+# It was still not answering four days later, and each retry every 30 minutes cost the next quote round
+# or chart 10-20 s. Each stall in a row doubles the pause, up to NASDAQ_STALL_MAX_SECONDS; any answer,
+# even an HTTP error, resets the count (2026-12-21).
+NASDAQ_STALL_MAX_SECONDS = 12 * 3600
+_nasdaq_block = {"until": 0.0, "stalls": 0}
 
 
 class NasdaqBlocked(RuntimeError):
@@ -793,15 +797,30 @@ def _get_json(url: str) -> Dict[str, Any]:
                     break
                 parts.append(chunk)
     except urllib.error.HTTPError as e:
-        if nasdaq and e.code == 403:
-            _nasdaq_block["until"] = time.time() + NASDAQ_BLOCK_SECONDS
+        if nasdaq:
+            _nasdaq_block["stalls"] = 0
+            if e.code == 403:
+                _nasdaq_block["until"] = time.time() + NASDAQ_BLOCK_SECONDS
         raise
     except (OSError, http.client.HTTPException):
         # timeouts, resets and refused connections (URLError is an OSError); other HTTP errors are verdicts
         if nasdaq:
-            _nasdaq_block["until"] = time.time() + NASDAQ_STALL_SECONDS
+            _nasdaq_stalled()
         raise
+    if nasdaq:
+        _nasdaq_block["stalls"] = 0
     return json.loads(b"".join(parts))
+
+
+def _nasdaq_stalled() -> None:
+    """Pause Nasdaq after a stall, twice as long as the last time if it stalled again on the first try
+    after that pause. Requests already waiting when the pause began fail too; they leave it as it is."""
+    now = time.time()
+    if now < _nasdaq_block["until"]:
+        return
+    stalls = _nasdaq_block.get("stalls", 0) + 1
+    _nasdaq_block["stalls"] = stalls
+    _nasdaq_block["until"] = now + min(NASDAQ_STALL_SECONDS * 2 ** (stalls - 1), NASDAQ_STALL_MAX_SECONDS)
 
 
 def _nasdaq(symbol: str, endpoint: str, cls: str) -> Optional[Dict[str, Any]]:
@@ -1380,11 +1399,22 @@ def _get_quotes_raw(symbols: List[str], force: bool = False, path: Optional[Path
 
 
 # ---------------------------------------------------------------- K-line charts
-# 1D: today's minute prices from Nasdaq (pre-market from 4:00 ET to after-hours) folded into
-# 5-minute candles. Longer ranges: daily OHLC from Nasdaq's historical endpoint, plus today's
-# candle built from the minute data, since the historical rows stop at yesterday.
-CHART_RANGES = {"1d": None, "1m": 31, "3m": 92, "6m": 183, "1y": 366, "5y": 1830}
-CHART_TTL = {"1d": 60, "daily": 600}
+# 1D: the latest trading day's bars, from its overnight session (21:00 ET the evening before) to the end
+# of after-hours. Longer ranges: daily OHLC, plus today's candle built from today's regular-session bars
+# while it trades, since the daily rows stop at yesterday. CNBC first since 2026-12-21 (Nasdaq had not
+# answered for four days and every retry cost the chart 10 s); Nasdaq only when CNBC has nothing.
+#
+# Bar sizes: a range asked for without one gets the first in CHART_INTERVALS, what the internal callers
+# (risk budget, daily action, lot advice, hint scores) have always had: daily bars, 5-minute for 1d.
+# The page asks for finer bars where CNBC keeps them: 1-minute bars go back ~30 days, 5-minute ~90,
+# 30-minute ~30 and hourly ~3 months (measured 2026-12-21), so 6m, 1y and 5y stay daily.
+CHART_RANGES = {"1d": None, "1w": 9, "1m": 31, "3m": 92, "6m": 183, "1y": 366, "5y": 1830}
+CHART_INTERVALS = {"1d": ("5min", "1min"), "1w": ("5min",), "1m": ("1d", "30min"), "3m": ("1d", "1h"),
+                   "6m": ("1d",), "1y": ("1d",), "5y": ("1d",)}
+CNBC_INTERVAL = {"1min": "1M", "5min": "5M", "30min": "30M", "1h": "1H", "1d": "1D"}
+INTERVAL_MINUTES = {"1min": 1, "5min": 5, "30min": 30, "1h": 60}
+CHART_TTL = {"1min": 60, "5min": 60, "30min": 300, "1h": 300, "1d": 600}
+WEEK_SESSIONS = 5           # trading days on the 1w chart
 INTRADAY_BUCKET_MIN = 5
 
 
@@ -1397,12 +1427,12 @@ def _asset_class(symbol: str, path: Optional[Path] = None) -> Optional[str]:
     return row["asset_class"] if row else None
 
 
-def _intraday(symbol: str, cls: str) -> Dict[str, Any]:
+def _intraday(symbol: str, cls: str, minutes: int = INTRADAY_BUCKET_MIN) -> Dict[str, Any]:
     data = _nasdaq(symbol, "chart", cls + "&charttype=rs") or {}
     pts = [(p["x"] // 1000, float(p["y"]), float(p.get("w") or 0)) for p in data.get("chart") or [] if p.get("y") is not None]
     pts = _drop_spikes(pts)
     candles: List[Dict[str, Any]] = []
-    step = INTRADAY_BUCKET_MIN * 60
+    step = minutes * 60
     for ts, price, vol in pts:
         b = ts - ts % step
         if candles and candles[-1]["time"] == b:
@@ -1413,20 +1443,51 @@ def _intraday(symbol: str, cls: str) -> Dict[str, Any]:
             candles.append({"time": b, "open": price, "high": price, "low": price, "close": price, "volume": vol})
     # Nasdaq's "x" is US-Eastern wall-clock time encoded as if it were UTC (the 4:00 AM point is
     # 04:00 UTC). Read it as UTC to get the ET clock; the chart shows it as ET the same way.
-    from datetime import timezone
     for c in candles:
-        t = datetime.fromtimestamp(c["time"], timezone.utc)
-        hm = t.hour * 60 + t.minute
-        c["session"] = _bar_session(hm)
+        c["session"] = _ts_session(c["time"])
     prev = _money(data.get("chartPrevClose")) if data.get("chartPrevClose") is not None else None
     return {"candles": candles, "prev_close": prev}
 
 
-def _bar_session(hm: int) -> str:
-    """The session of an intraday bar from its ET clock minute (overnight from 21:00 to 04:00, 2026-12-06)."""
+def _bar_session(hm: int, close_min: int = us_calendar.REGULAR_CLOSE_HOUR * 60) -> str:
+    """The session of an intraday bar from its ET clock minute (overnight from 21:00 to 04:00, 2026-12-06);
+    after an early close (13:00) the afternoon is after-hours."""
     if hm < us_calendar.PRE_OPEN_HOUR * 60 or hm >= us_calendar.OVERNIGHT_OPEN_HOUR * 60:
         return "overnight"
-    return "pre" if hm < 570 else "post" if hm >= 960 else "regular"
+    return "pre" if hm < 570 else "post" if hm >= close_min else "regular"
+
+
+def _ts_day(ts: int) -> date:
+    """The trading day of a bar stamped with ET wall-clock time encoded as UTC: from 21:00 it is the next
+    day's overnight session."""
+    from datetime import timezone
+    t = datetime.fromtimestamp(ts, timezone.utc)
+    d = t.date()
+    return date.fromordinal(d.toordinal() + 1) if t.hour >= us_calendar.OVERNIGHT_OPEN_HOUR else d
+
+
+def _ts_session(ts: int) -> str:
+    from datetime import timezone
+    t = datetime.fromtimestamp(ts, timezone.utc)
+    return _bar_session(t.hour * 60 + t.minute, us_calendar.close_hour(_ts_day(ts)) * 60)
+
+
+def _day_axis(day: date) -> Dict[str, Any]:
+    """The 1D chart's fixed time axis: the whole trading day, from its overnight session at 21:00 ET the
+    evening before to the end of after-hours, split into its four sessions (ET wall-clock encoded as UTC,
+    like the bars), so the chart fills in from the left as the day trades."""
+    from datetime import timezone
+
+    def at(d: date, hour: int, minute: int = 0) -> int:
+        return int(datetime(d.year, d.month, d.day, hour, minute, tzinfo=timezone.utc).timestamp())
+    eve = date.fromordinal(day.toordinal() - 1)
+    close, post_end = us_calendar.close_hour(day), us_calendar.post_end_hour(day)
+    bounds = [("overnight", at(eve, us_calendar.OVERNIGHT_OPEN_HOUR), at(day, us_calendar.PRE_OPEN_HOUR)),
+              ("pre", at(day, us_calendar.PRE_OPEN_HOUR), at(day, 9, 30)),
+              ("regular", at(day, 9, 30), at(day, close)),
+              ("post", at(day, close), at(day, post_end))]
+    return {"day": day.isoformat(), "start": bounds[0][1], "end": bounds[-1][2],
+            "sessions": [{"session": s, "start": a, "end": b} for s, a, b in bounds]}
 
 
 def _bar_day(t: str) -> str:
@@ -1484,8 +1545,12 @@ CNBC_BARS_URL = "https://ts-api.cnbc.com/harmony/app/bars/{sym}/{interval}/{star
 
 
 def _cnbc_bars(symbol: str, interval: str, start: date, end: date) -> List[Dict[str, Any]]:
-    d = _get_json(CNBC_BARS_URL.format(sym=urllib.parse.quote(symbol), interval=interval,
-                                       start=start.strftime("%Y%m%d") + "000000", end=end.strftime("%Y%m%d") + "235959"))
+    return _parse_cnbc_bars(_get_json(CNBC_BARS_URL.format(
+        sym=urllib.parse.quote(symbol), interval=interval,
+        start=start.strftime("%Y%m%d") + "000000", end=end.strftime("%Y%m%d") + "235959")))
+
+
+def _parse_cnbc_bars(d: Dict[str, Any]) -> List[Dict[str, Any]]:
     out = []
     for b in ((d.get("barData") or {}).get("priceBars")) or []:
         o, h, l, c = (_money(b.get(k)) for k in ("open", "high", "low", "close"))
@@ -1495,105 +1560,272 @@ def _cnbc_bars(symbol: str, interval: str, start: date, end: date) -> List[Dict[
     return out
 
 
-def _intraday_cnbc(symbol: str, path: Optional[Path] = None) -> Dict[str, Any]:
-    """The latest trading day with bars in the last few (today's once its overnight session has traded),
-    as _intraday returns; a day's bars start with its overnight session the evening before."""
+# The bars behind CNBC's own quote-page charts: one URL per symbol and span, which CNBC usually answers
+# from its cache in under a second, where a dated _cnbc_bars request took 3-10 s the first time each day
+# (2026-12-21). 1D: the trading day's 1-minute bars from its overnight session (the same bars as
+# _cnbc_bars 1M); 5D: 5-minute bars of the last five or so days; 1Y: two years of daily bars.
+CNBC_CHART_URL = "https://ts-api.cnbc.com/harmony/app/charts/{span}.json?symbol={sym}"
+CNBC_CHART_DAILY_DAYS = 366     # 1Y.json reaches back two years; ranges up to a year are cut from it
+
+
+def _cnbc_chart(symbol: str, span: str) -> List[Dict[str, Any]]:
+    return _parse_cnbc_bars(_get_json(CNBC_CHART_URL.format(span=span, sym=urllib.parse.quote(symbol))))
+
+
+def _as_candles(bars: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """CNBC intraday bars as chart candles with their session (ET wall-clock encoded as UTC). A stray
+    print on a day that does not trade (one on Sunday 20:00, before the overnight session opens at 21:00,
+    2026-12-21) is dropped: it would count as a trading day of its own."""
     from datetime import timezone
-    today = datetime.now(US_EAST).date()
-    bars = _cnbc_bars(symbol, f"{INTRADAY_BUCKET_MIN}M", date.fromordinal(today.toordinal() - 5), today)
-    day = max((_bar_day(b["t"]) for b in bars), default=None)
-    candles = []
+    out = []
     for b in bars:
-        if _bar_day(b["t"]) != day:
+        ts = int(datetime.strptime(b["t"], "%Y%m%d%H%M%S").replace(tzinfo=timezone.utc).timestamp())
+        if not us_calendar.is_trading_day(_ts_day(ts)):
             continue
-        t = datetime.strptime(b["t"], "%Y%m%d%H%M%S").replace(tzinfo=timezone.utc)
-        hm = t.hour * 60 + t.minute
-        candles.append({"time": int(t.timestamp()), "open": b["open"], "high": b["high"], "low": b["low"],
-                        "close": b["close"], "volume": b["volume"],
-                        "session": _bar_session(hm)})
+        out.append({"time": ts, "open": b["open"], "high": b["high"], "low": b["low"], "close": b["close"],
+                    "volume": b["volume"], "session": _ts_session(ts)})
+    return out
+
+
+def _cnbc_candles(symbol: str, interval: str, start: date, end: date, retry: bool = True) -> List[Dict[str, Any]]:
+    """Dated CNBC bars as candles. CNBC now and then answers an ordinary request with no bars at all (an
+    hourly month, 2026-12-21), so an empty reply is asked once more."""
+    bars = _cnbc_bars(symbol, CNBC_INTERVAL[interval], start, end)
+    if not bars and retry:
+        bars = _cnbc_bars(symbol, CNBC_INTERVAL[interval], start, end)
+    return _as_candles(bars)
+
+
+def _fold(candles: List[Dict[str, Any]], minutes: int) -> List[Dict[str, Any]]:
+    """Merge candles into `minutes`-long ones on the ET clock, never across a session boundary."""
+    step, out = minutes * 60, []
+    for c in candles:
+        b = c["time"] - c["time"] % step
+        last = out[-1] if out else None
+        if last and last["time"] == b and last["session"] == c["session"]:
+            last["high"], last["low"], last["close"] = max(last["high"], c["high"]), min(last["low"], c["low"]), c["close"]
+            last["volume"] += c["volume"]
+        else:
+            out.append({**c, "time": b})
+    return out
+
+
+def _latest_day(candles: List[Dict[str, Any]]) -> tuple:
+    day = max((_ts_day(c["time"]) for c in candles), default=None)
+    return day, [c for c in candles if _ts_day(c["time"]) == day]
+
+
+def _intraday_cnbc(symbol: str, path: Optional[Path] = None, interval: str = "5min") -> Dict[str, Any]:
+    """The latest trading day with bars (today's once its overnight session has traded), as _intraday
+    returns plus that day; a day's bars start with its overnight session the evening before. From
+    CNBC's 1D chart, folded to `interval`; failing that, dated bars for the trading day and the evening
+    before it (five days of 1-minute bars are ~5,000 rows), then for the last five days."""
+    today = datetime.now(US_EAST).date()
+    td = trading_day()
+    try:
+        day, candles = _latest_day(_as_candles(_cnbc_chart(symbol, "1D")))
+        if candles and interval != "1min":
+            candles = _fold(candles, INTERVAL_MINUTES[interval])
+    except Exception:  # noqa: BLE001
+        day, candles = None, []
+    if not candles:
+        day, candles = _latest_day(_cnbc_candles(symbol, interval, date.fromordinal(td.toordinal() - 1), max(today, td)))
+    if not candles:
+        day, candles = _latest_day(_cnbc_candles(symbol, interval, date.fromordinal(today.toordinal() - 5), today, retry=False))
     prev = None
     conn = _conn(path)
     try:
         row = conn.execute("SELECT data FROM quotes WHERE symbol = ?", (symbol,)).fetchone()
-        if row and day == trading_day().strftime("%Y%m%d"):
+        if row and day == td:
             prev = json.loads(row["data"]).get("prev_close")
     finally:
         conn.close()
-    return {"candles": candles, "prev_close": prev}
+    return {"candles": candles, "prev_close": prev, "day": day}
+
+
+def _week_cnbc(symbol: str) -> List[Dict[str, Any]]:
+    """5-minute bars of the last WEEK_SESSIONS trading days, all four sessions: CNBC's 5D chart, else dated bars."""
+    try:
+        candles = _as_candles(_cnbc_chart(symbol, "5D"))
+    except Exception:  # noqa: BLE001
+        candles = []
+    if not candles:
+        today = datetime.now(US_EAST).date()
+        candles = _cnbc_candles(symbol, "5min", date.fromordinal(today.toordinal() - CHART_RANGES["1w"]), today)
+    keep = set(sorted({_ts_day(c["time"]) for c in candles})[-WEEK_SESSIONS:])
+    return [c for c in candles if _ts_day(c["time"]) in keep]
+
+
+def _multi_day_cnbc(symbol: str, rng: str, interval: str) -> List[Dict[str, Any]]:
+    """Intraday bars over several days (1w, 1m, 3m on the page), all four sessions."""
+    if rng == "1w":
+        return _week_cnbc(symbol)
+    today = datetime.now(US_EAST).date()
+    return _cnbc_candles(symbol, interval, date.fromordinal(today.toordinal() - CHART_RANGES[rng]), today)
 
 
 def _daily_cnbc(symbol: str, days: int) -> List[Dict[str, Any]]:
     today = datetime.now(US_EAST).date()
-    return [{"time": f"{b['t'][:4]}-{b['t'][4:6]}-{b['t'][6:8]}", "open": b["open"], "high": b["high"], "low": b["low"],
-             "close": b["close"], "volume": b["volume"]}
-            for b in _cnbc_bars(symbol, "1D", date.fromordinal(today.toordinal() - days), today)]
-
-
-def get_chart(symbol: str, rng: str = "1d", path: Optional[Path] = None) -> Dict[str, Any]:
-    symbol = re.sub(r"\s+", "", str(symbol or "")).upper()
-    if rng not in CHART_RANGES:
-        raise ValueError(f"unknown range {rng!r}")
-    if not re.fullmatch(r"[A-Z][A-Z0-9.\-/]{0,9}", symbol):
-        raise ValueError("bad symbol")
-    ttl = CHART_TTL["1d" if rng == "1d" else "daily"]
-    conn = _conn(path)
-    try:
-        row = conn.execute("SELECT data, fetched_at FROM charts WHERE symbol = ? AND range = ?", (symbol, rng)).fetchone()
-    finally:
-        conn.close()
-    if row and time.time() - row["fetched_at"] < ttl:
-        return {**json.loads(row["data"]), "cached": True}
-    known = _asset_class(symbol, path)
-    last_err = None
-    # Nasdaq per asset class (skipped while it is refusing this client), then CNBC.
-    sources = [] if nasdaq_blocked() else [
-        ("nasdaq", lambda cls=cls: _intraday(symbol, cls), lambda cls=cls: _daily(symbol, cls, CHART_RANGES[rng]))
-        for cls in ([known] if known else []) + [c for c in ("stocks", "etf") if c != known]]
-    sources.append(("cnbc", lambda: _intraday_cnbc(symbol, path), lambda: _daily_cnbc(symbol, CHART_RANGES[rng])))
-    for source, get_intraday, get_daily in sources:
+    frm = date.fromordinal(today.toordinal() - days)
+    bars: List[Dict[str, Any]] = []
+    if days <= CNBC_CHART_DAILY_DAYS:
         try:
-            intraday = get_intraday()
-            if rng == "1d":
-                if not intraday["candles"]:
-                    continue
-                result = {"symbol": symbol, "range": rng, "interval": f"{INTRADAY_BUCKET_MIN}m", "source": source, **intraday}
-                ref = ref_prices([symbol], path=path).get(symbol)
-                if ref:   # the baseline is the previous after-hours end, as the day's move
-                    result["close_prev"], result["prev_close"], result["ref_basis"] = result.get("prev_close"), ref["ref_price"], "post_close"
-            else:
-                candles = get_daily()
-                if not candles:
-                    continue
-                from datetime import timezone
-                today = datetime.now(US_EAST).date().isoformat()
-                # Today's candle, while it trades: the intraday bars must be today's. Before the open, on a
-                # weekend or a holiday they are the last session's, already the last daily bar (until
-                # 2026-11-26 they were added again under today's date, a second bar for the same session).
-                reg = [c for c in intraday["candles"] if c["session"] == "regular"
-                       and datetime.fromtimestamp(c["time"], timezone.utc).date().isoformat() == today]
-                if reg and candles[-1]["time"] < today:
-                    candles.append({"time": today, "open": reg[0]["open"], "high": max(c["high"] for c in reg),
-                                    "low": min(c["low"] for c in reg), "close": reg[-1]["close"],
-                                    "volume": sum(c["volume"] for c in reg), "partial": True})
-                result = {"symbol": symbol, "range": rng, "interval": "1d", "source": source, "candles": candles}
-            break
+            bars = [b for b in _cnbc_chart(symbol, "1Y") if b["t"][:8] >= frm.strftime("%Y%m%d")]
+        except Exception:  # noqa: BLE001
+            bars = []
+    if not bars:
+        bars = _cnbc_bars(symbol, "1D", frm, today)
+    return [{"time": f"{b['t'][:4]}-{b['t'][4:6]}-{b['t'][6:8]}", "open": b["open"], "high": b["high"], "low": b["low"],
+             "close": b["close"], "volume": b["volume"]} for b in bars]
+
+
+def _regular_started(now: Optional[datetime] = None) -> bool:
+    """Whether today's regular session has begun, so today's daily candle is to be built from its bars."""
+    t = (now or datetime.now(US_EAST)).astimezone(US_EAST)
+    return us_calendar.is_trading_day(t.date()) and (t.hour, t.minute) >= (9, 30)
+
+
+def _regular_by_day_cnbc(symbol: str, start: date) -> Dict[str, List[Dict[str, Any]]]:
+    """Regular-session bars from `start` to today, by trading day (ISO date). The latest day's from CNBC's
+    1-minute 1D chart, where the 16:00 closing cross falls in the after-hours 16:00 bar. Earlier days from
+    its 5D chart (else dated bars), whose last regular 5-minute bar holds that cross as well (on
+    2026-12-21 ten times the rest of a large-cap's session put together, far above what CNBC's daily row
+    said), so that bar's volume is left out."""
+    today = datetime.now(US_EAST).date()
+    out: Dict[str, List[Dict[str, Any]]] = {}
+    try:
+        minutes = _as_candles(_cnbc_chart(symbol, "1D"))
+    except Exception:  # noqa: BLE001
+        minutes = []
+    for c in minutes:
+        d = _ts_day(c["time"])
+        if c["session"] == "regular" and d >= start:
+            out.setdefault(d.isoformat(), []).append(c)
+    if out and min(out) <= start.isoformat():
+        return out
+    try:
+        candles = _as_candles(_cnbc_chart(symbol, "5D"))
+    except Exception:  # noqa: BLE001
+        candles = []
+    if not candles or min(_ts_day(c["time"]) for c in candles) > start:
+        candles = _cnbc_candles(symbol, "5min", start, today, retry=False)
+    from datetime import timezone
+    from_minutes = set(out)
+    for c in candles:
+        d = _ts_day(c["time"])
+        if c["session"] != "regular" or d < start or d.isoformat() in from_minutes:
+            continue
+        close = int(datetime(d.year, d.month, d.day, us_calendar.close_hour(d), tzinfo=timezone.utc).timestamp())
+        out.setdefault(d.isoformat(), []).append({**c, "volume": 0.0} if c["time"] >= close - 300 else c)
+    return out
+
+
+def _regular_today_nasdaq(symbol: str, cls: str) -> Dict[str, List[Dict[str, Any]]]:
+    """Today's regular-session bars from Nasdaq's minute data. Before the open, on a weekend or a holiday
+    that data is the last session's, which the daily bars already end with, so it gives nothing (until
+    2026-11-26 it was added again under today's date, a second bar for the same session)."""
+    from datetime import timezone
+    today = datetime.now(US_EAST).date().isoformat()
+    reg = [c for c in _intraday(symbol, cls)["candles"] if c["session"] == "regular"
+           and datetime.fromtimestamp(c["time"], timezone.utc).date().isoformat() == today]
+    return {today: reg} if reg else {}
+
+
+def _append_sessions(candles: List[Dict[str, Any]], by_day: Dict[str, List[Dict[str, Any]]]) -> None:
+    """Add a daily candle for each day with regular-session bars that the daily rows do not have yet
+    (they stop at the last finished day, sometimes the one before); today's is marked partial."""
+    today = datetime.now(US_EAST).date().isoformat()
+    for d in sorted(by_day):
+        reg = by_day[d]
+        if reg and candles and d > candles[-1]["time"]:
+            candles.append({"time": d, "open": reg[0]["open"], "high": max(c["high"] for c in reg),
+                            "low": min(c["low"] for c in reg), "close": reg[-1]["close"],
+                            "volume": sum(c["volume"] for c in reg), **({"partial": True} if d == today else {})})
+
+
+def _build_chart(symbol: str, rng: str, interval: str, path: Optional[Path] = None) -> Dict[str, Any]:
+    """Fetch a chart: CNBC first, then Nasdaq per asset class (skipped while it is paused)."""
+    known = _asset_class(symbol, path)
+    classes = [] if nasdaq_blocked() else ([known] if known else []) + [c for c in ("stocks", "etf") if c != known]
+    last_err: Optional[Exception] = None
+    base = {"symbol": symbol, "range": rng, "interval": interval}
+    if rng == "1d":
+        tries = [("cnbc", lambda: _intraday_cnbc(symbol, path, interval))]
+        tries += [("nasdaq", lambda cls=cls: _intraday(symbol, cls, INTERVAL_MINUTES[interval])) for cls in classes]
+        for source, get in tries:
+            try:
+                intraday = get()
+            except Exception as e:  # noqa: BLE001
+                last_err = e
+                continue
+            if not intraday["candles"]:
+                continue
+            day = intraday.pop("day", None) or _ts_day(intraday["candles"][-1]["time"])
+            result = {**base, "source": source, **intraday, "axis": _day_axis(day)}
+            ref = ref_prices([symbol], path=path).get(symbol)
+            if ref:   # the baseline is the previous after-hours end, as the day's move
+                result["close_prev"], result["prev_close"], result["ref_basis"] = result.get("prev_close"), ref["ref_price"], "post_close"
+            return result
+    elif interval != "1d":
+        try:
+            candles = _multi_day_cnbc(symbol, rng, interval)
+            if candles:
+                return {**base, "source": "cnbc", "candles": candles}
         except Exception as e:  # noqa: BLE001
             last_err = e
     else:
-        if row:
-            return {**json.loads(row["data"]), "cached": True, "stale": True}
-        raise ValueError(f"No chart data for {symbol}{f': {last_err}' if last_err else ''}")
+        today = datetime.now(US_EAST).date()
+        started = _regular_started()
+        # Today's session is fetched beside the daily rows while it trades; a finished day the daily rows
+        # do not have yet (they lag by a day now and then) is fetched after them.
+        recent_from = us_calendar.previous_trading_day(today)
+        tries = [("cnbc", lambda: _daily_cnbc(symbol, CHART_RANGES[rng]), lambda d: _regular_by_day_cnbc(symbol, d))]
+        tries += [("nasdaq", lambda cls=cls: _daily(symbol, cls, CHART_RANGES[rng]),
+                   lambda d, cls=cls: _regular_today_nasdaq(symbol, cls)) for cls in classes]
+        for source, get_daily, get_recent in tries:
+            try:
+                if started:
+                    with ThreadPoolExecutor(2) as ex:
+                        f_daily, f_recent = ex.submit(get_daily), ex.submit(get_recent, today)
+                        candles = f_daily.result()
+                        try:
+                            recent = f_recent.result()
+                        except Exception:  # noqa: BLE001 - the history stands without today's candle
+                            recent = {}
+                else:
+                    candles, recent = get_daily(), {}
+                if candles and source == "cnbc" and candles[-1]["time"] < recent_from.isoformat():
+                    try:
+                        recent = {**get_recent(date.fromordinal(date.fromisoformat(candles[-1]["time"]).toordinal() + 1)),
+                                  **recent}
+                    except Exception:  # noqa: BLE001
+                        pass
+            except Exception as e:  # noqa: BLE001
+                last_err = e
+                continue
+            if not candles:
+                continue
+            _append_sessions(candles, recent)
+            return {**base, "source": source, "candles": candles}
+    raise ValueError(f"No chart data for {symbol}{f': {last_err}' if last_err else ''}")
+
+
+def _chart_key(rng: str, interval: str) -> str:
+    return rng if interval == CHART_INTERVALS[rng][0] else f"{rng}@{interval}"
+
+
+def _store_chart(symbol: str, key: str, result: Dict[str, Any], path: Optional[Path] = None) -> None:
     conn: Optional[sqlite3.Connection] = None
     try:
         conn = _write_conn(path)
         conn.execute("INSERT INTO charts(symbol, range, data, fetched_at) VALUES (?, ?, ?, ?) ON CONFLICT(symbol, range) "
                      "DO UPDATE SET data=excluded.data, fetched_at=excluded.fetched_at",
-                     (symbol, rng, json.dumps(result), time.time()))
+                     (symbol, key, json.dumps(result), time.time()))
         conn.execute("COMMIT")
     except sqlite3.OperationalError as e:
         if conn is not None and conn.in_transaction:
             conn.execute("ROLLBACK")
-        print(f"[portfolio] chart cache write skipped for {symbol} ({rng}): {e}")
+        print(f"[portfolio] chart cache write skipped for {symbol} ({key}): {e}")
     except BaseException:
         if conn is not None and conn.in_transaction:
             conn.execute("ROLLBACK")
@@ -1601,6 +1833,79 @@ def get_chart(symbol: str, rng: str = "1d", path: Optional[Path] = None) -> Dict
     finally:
         if conn is not None:
             conn.close()
+
+
+# The page gets an expired chart at once and a refresh starts behind it (2026-12-21): opening a chart had
+# waited on two CNBC requests, 3-6 s each now and then. One refresh per chart at a time, at most
+# CHART_REFRESH_SLOTS together (markets.db write lock); a failed one is not retried for CHART_RETRY_SECONDS.
+CHART_REFRESH_SLOTS = 2
+CHART_RETRY_SECONDS = 60
+_chart_refresh_lock = threading.Lock()
+_chart_refresh_slots = threading.BoundedSemaphore(CHART_REFRESH_SLOTS)
+_chart_refreshing: Dict[tuple, float] = {}
+_chart_refresh_failed: Dict[tuple, float] = {}
+
+
+def _refresh_chart_later(symbol: str, rng: str, interval: str, path: Optional[Path] = None) -> bool:
+    """Start refreshing a stored chart in the background; whether a refresh is now under way."""
+    k = (symbol, rng, interval, str(path))
+    with _chart_refresh_lock:
+        if k in _chart_refreshing:
+            return True
+        if time.time() - _chart_refresh_failed.get(k, 0.0) < CHART_RETRY_SECONDS:
+            return False
+        _chart_refreshing[k] = time.time()
+
+    def run() -> None:
+        ok = False
+        try:
+            with _chart_refresh_slots:
+                _store_chart(symbol, _chart_key(rng, interval), _build_chart(symbol, rng, interval, path), path)
+            ok = True
+        except Exception as e:  # noqa: BLE001
+            print(f"[portfolio] chart refresh failed for {symbol} ({rng}, {interval}): {e}")
+        finally:
+            with _chart_refresh_lock:
+                _chart_refreshing.pop(k, None)
+                if ok:
+                    _chart_refresh_failed.pop(k, None)
+                else:
+                    _chart_refresh_failed[k] = time.time()
+    threading.Thread(target=run, name=f"chart-{symbol}-{rng}", daemon=True).start()
+    return True
+
+
+def get_chart(symbol: str, rng: str = "1d", path: Optional[Path] = None, interval: Optional[str] = None,
+              stale_ok: bool = False) -> Dict[str, Any]:
+    """A chart for one range, from the cache while it is fresh. With stale_ok (the page) an expired one
+    comes back at once, marked refreshing while a background refresh brings it up to date; otherwise
+    the caller waits for the new one."""
+    symbol = re.sub(r"\s+", "", str(symbol or "")).upper()
+    if rng not in CHART_RANGES:
+        raise ValueError(f"unknown range {rng!r}")
+    interval = interval or CHART_INTERVALS[rng][0]
+    if interval not in CHART_INTERVALS[rng]:
+        raise ValueError(f"no {interval!r} bars for range {rng!r}")
+    if not re.fullmatch(r"[A-Z][A-Z0-9.\-/]{0,9}", symbol):
+        raise ValueError("bad symbol")
+    key = _chart_key(rng, interval)
+    conn = _conn(path)
+    try:
+        row = conn.execute("SELECT data, fetched_at FROM charts WHERE symbol = ? AND range = ?", (symbol, key)).fetchone()
+    finally:
+        conn.close()
+    if row and time.time() - row["fetched_at"] < CHART_TTL[interval]:
+        return {**json.loads(row["data"]), "cached": True}
+    if row and stale_ok:
+        return {**json.loads(row["data"]), "cached": True, "stale": True,
+                "refreshing": _refresh_chart_later(symbol, rng, interval, path)}
+    try:
+        result = _build_chart(symbol, rng, interval, path)
+    except ValueError:
+        if row:
+            return {**json.loads(row["data"]), "cached": True, "stale": True}
+        raise
+    _store_chart(symbol, key, result, path)
     return {**result, "cached": False}
 
 

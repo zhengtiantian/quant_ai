@@ -258,6 +258,17 @@ class PortfolioTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.tx(id=tid, quantity=2, price=100)
 
+    def cnbc_down(self):
+        """CNBC failing (it is asked first since 2026-12-21), so a chart test reaches the Nasdaq fallback;
+        today's session is taken as begun so today's daily candle is built."""
+        from contextlib import ExitStack
+        stack = ExitStack()
+        stack.enter_context(mock.patch.object(pf, "_cnbc_chart", side_effect=OSError("cnbc down")))
+        stack.enter_context(mock.patch.object(pf, "_cnbc_bars", side_effect=OSError("cnbc down")))
+        stack.enter_context(mock.patch.object(pf, "_regular_started", return_value=True))
+        stack.enter_context(mock.patch.object(pf, "nasdaq_blocked", return_value=False))
+        return stack
+
     def test_chart_daily_appends_todays_partial_candle_and_caches(self):
         from datetime import datetime, timezone
         today = datetime.now(pf.US_EAST).date()
@@ -271,7 +282,7 @@ class PortfolioTest(unittest.TestCase):
 
         def fake_nasdaq(symbol, endpoint, cls):
             return minutes if endpoint == "chart" else hist if endpoint == "historical" else None
-        with mock.patch.object(pf, "_nasdaq", side_effect=fake_nasdaq) as m:
+        with mock.patch.object(pf, "_nasdaq", side_effect=fake_nasdaq) as m, self.cnbc_down():
             day = pf.get_chart("NVDA", "1d", self.db)
             self.assertEqual([c["session"] for c in day["candles"]], ["pre", "regular", "regular"])
             self.assertEqual(day["prev_close"], 98.5)
@@ -301,7 +312,7 @@ class PortfolioTest(unittest.TestCase):
 
         def fake_nasdaq(symbol, endpoint, cls):
             return minutes if endpoint == "chart" else hist if endpoint == "historical" else None
-        with mock.patch.object(pf, "_nasdaq", side_effect=fake_nasdaq):
+        with mock.patch.object(pf, "_nasdaq", side_effect=fake_nasdaq), self.cnbc_down():
             daily = pf.get_chart("NVDA", "1y", self.db)
         self.assertEqual([c["time"] for c in daily["candles"]], [last.isoformat()])
         self.assertFalse(daily["candles"][-1].get("partial"))
@@ -533,14 +544,16 @@ class PortfolioTest(unittest.TestCase):
 
 
     def test_chart_comes_from_cnbc_while_nasdaq_is_blocked(self):
-        day = pf.datetime.now(pf.US_EAST).date().strftime("%Y%m%d")
+        day = "20261218"
         bars = [{"t": day + "040000", "open": 10.0, "high": 11.0, "low": 9.5, "close": 10.5, "volume": 100.0},
                 {"t": day + "093000", "open": 10.5, "high": 12.0, "low": 10.4, "close": 11.8, "volume": 900.0}]
         with mock.patch.object(pf, "nasdaq_blocked", return_value=True), \
              mock.patch.object(pf, "_intraday", side_effect=AssertionError("Nasdaq must not be asked")), \
+             mock.patch.object(pf, "_cnbc_chart", return_value=bars), \
              mock.patch.object(pf, "_cnbc_bars", return_value=bars):
             out = pf.get_chart("NVDA", "1d", path=self.db)
         self.assertEqual(out["source"], "cnbc")
+        self.assertEqual(out["axis"]["day"], "2026-12-18")
         self.assertEqual([c["session"] for c in out["candles"]], ["pre", "regular"])
         self.assertEqual(out["candles"][1]["high"], 12.0)
 
@@ -740,7 +753,7 @@ class ChartCacheLockResilienceTest(unittest.TestCase):
             db_path = Path(tmp) / "m.db"
             pf.init_db(db_path)
             with patch.object(pf, "nasdaq_blocked", return_value=False), \
-                 patch.object(pf, "_intraday", return_value={"candles": candles, "prev_close": 10.0}), \
+                 patch.object(pf, "_intraday_cnbc", return_value={"candles": candles, "prev_close": 10.0, "day": None}), \
                  patch.object(pf, "ref_prices", return_value={}), \
                  patch.object(pf, "_write_conn", side_effect=sqlite3.OperationalError("database is locked")):
                 res = pf.get_chart("NVDA", "1d", path=db_path)
@@ -754,8 +767,8 @@ class NasdaqStallTest(unittest.TestCase):
     URL = "https://api.nasdaq.com/api/quote/NVDA/info?assetclass=stocks"
 
     def setUp(self):
-        pf._nasdaq_block["until"] = 0.0
-        self.addCleanup(pf._nasdaq_block.update, until=0.0)
+        pf._nasdaq_block.update(until=0.0, stalls=0)
+        self.addCleanup(pf._nasdaq_block.update, until=0.0, stalls=0)
 
     def test_a_timeout_pauses_nasdaq_and_the_next_request_is_not_sent(self):
         import urllib.error
@@ -784,3 +797,210 @@ class NasdaqStallTest(unittest.TestCase):
             with self.assertRaises(TimeoutError):
                 pf._get_json("https://quote.cnbc.com/quote-html-webservice/restQuote/symbolType/symbol?symbols=NVDA")
         self.assertFalse(pf.nasdaq_blocked())
+
+    def test_stalling_again_after_a_pause_doubles_it_and_an_answer_resets_it(self):
+        """2026-12-21: four days of stalls; a retry every 30 minutes cost a quote round or a chart 10-20 s."""
+        import time
+        import urllib.error
+
+        def stall():
+            pf._nasdaq_block["until"] = 0.0          # the last pause has run out
+            with mock.patch("urllib.request.urlopen", side_effect=TimeoutError("slow")):
+                with self.assertRaises(TimeoutError):
+                    pf._get_json(self.URL)
+            return round((pf._nasdaq_block["until"] - time.time()) / 60)
+        self.assertEqual([stall(), stall(), stall()], [30, 60, 120])
+        until = pf._nasdaq_block["until"]
+        pf._nasdaq_stalled()                          # a request already waiting when the pause began
+        self.assertEqual(pf._nasdaq_block["until"], until)
+        pf._nasdaq_block["until"] = 0.0
+        with mock.patch("urllib.request.urlopen", side_effect=urllib.error.HTTPError(self.URL, 404, "Not Found", {}, None)):
+            with self.assertRaises(urllib.error.HTTPError):
+                pf._get_json(self.URL)
+        self.assertEqual(stall(), 30)
+        pf._nasdaq_block["stalls"] = 10
+        self.assertEqual(stall(), pf.NASDAQ_STALL_MAX_SECONDS // 60)
+
+
+class ChartIntervalsAndRefreshTest(unittest.TestCase):
+    """2026-12-21: finer bars for the page from CNBC's quote-page charts, the 1D chart's whole-day axis
+    with its four sessions, and an expired chart served at once while it refreshes."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.db = Path(self.tmp.name) / "c.db"
+        pf.init_db(self.db)
+        for name, value in (("nasdaq_blocked", True), ("ref_prices", {})):
+            p = mock.patch.object(pf, name, return_value=value)
+            p.start()
+            self.addCleanup(p.stop)
+        pf._chart_refreshing.clear()
+        pf._chart_refresh_failed.clear()
+        self.addCleanup(pf._chart_refresh_failed.clear)
+
+    @staticmethod
+    def bar(t, close, volume=10.0):
+        return {"t": t, "open": close, "high": close + 1, "low": close - 1, "close": close, "volume": volume}
+
+    @staticmethod
+    def hm(ts):
+        from datetime import datetime, timezone
+        return datetime.fromtimestamp(ts, timezone.utc).strftime("%m-%d %H:%M")
+
+    def expire(self):
+        import sqlite3
+        conn = sqlite3.connect(self.db)
+        conn.execute("UPDATE charts SET fetched_at = fetched_at - 86400")
+        conn.commit()
+        conn.close()
+
+    def wait_for_refreshes(self):
+        import time
+        for _ in range(250):
+            if not pf._chart_refreshing:
+                return
+            time.sleep(0.02)
+        self.fail("background chart refresh did not finish")
+
+    def test_the_day_axis_runs_from_the_overnight_open_to_the_end_of_after_hours(self):
+        ax = pf._day_axis(pf.date(2026, 12, 21))           # a Monday: its overnight opens Sunday 21:00
+        self.assertEqual([(s["session"], self.hm(s["start"]), self.hm(s["end"])) for s in ax["sessions"]],
+                         [("overnight", "12-20 21:00", "12-21 04:00"), ("pre", "12-21 04:00", "12-21 09:30"),
+                          ("regular", "12-21 09:30", "12-21 16:00"), ("post", "12-21 16:00", "12-21 20:00")])
+        early = pf._day_axis(pf.date(2026, 12, 24))         # 13:00 close, after-hours to 17:00
+        self.assertEqual((self.hm(early["sessions"][2]["end"]), self.hm(early["end"])), ("12-24 13:00", "12-24 17:00"))
+
+    def test_bars_get_their_session_and_a_stray_print_on_a_closed_day_is_dropped(self):
+        bars = [self.bar("20261220200000", 1),            # Sunday 20:00, before the overnight opens
+                self.bar("20261220210000", 2), self.bar("20261221040000", 3), self.bar("20261221093000", 4),
+                self.bar("20261221160000", 5), self.bar("20261224140000", 6)]   # after the 13:00 early close
+        c = pf._as_candles(bars)
+        self.assertEqual([x["session"] for x in c], ["overnight", "pre", "regular", "post", "post"])
+        self.assertEqual(pf._ts_day(c[0]["time"]), pf.date(2026, 12, 21))
+        folded = pf._fold(pf._as_candles([self.bar(f"20261221{t}00", i) for i, t in enumerate(("0925", "0926", "0929", "0930", "0931"))]), 5)
+        self.assertEqual([(x["session"], x["open"], x["close"], x["volume"]) for x in folded],
+                         [("pre", 0, 2, 30.0), ("regular", 3, 4, 20.0)])
+
+    def test_1d_comes_from_cnbcs_day_chart_in_1_or_5_minute_bars_with_its_axis(self):
+        bars = [self.bar("20261217210000", 1), self.bar("20261218093000", 2), self.bar("20261218093100", 3),
+                self.bar("20261218093500", 4)]
+        with mock.patch.object(pf, "_cnbc_chart", return_value=bars) as chart, \
+             mock.patch.object(pf, "_cnbc_bars", side_effect=AssertionError("dated bars not needed")):
+            fine = pf.get_chart("NVDA", "1d", self.db, interval="1min")
+            default = pf.get_chart("NVDA", "1d", self.db)
+        self.assertEqual(chart.call_args[0], ("NVDA", "1D"))
+        self.assertEqual((fine["interval"], len(fine["candles"])), ("1min", 4))
+        self.assertEqual((default["interval"], [c["close"] for c in default["candles"]]), ("5min", [1, 3, 4]))
+        self.assertEqual(fine["axis"]["day"], "2026-12-18")
+        self.assertEqual(fine["axis"]["start"], fine["candles"][0]["time"])     # 21:00 the evening before
+
+    def test_the_week_is_the_last_five_trading_days(self):
+        bars = [self.bar("20261211163000", 1),            # the Friday before: a sixth day, left out
+                self.bar("20261213200000", 2),            # a stray Sunday print
+                self.bar("20261213210000", 3)]            # Monday's overnight session
+        bars += [self.bar(f"202612{d}100000", 10 + d) for d in (15, 16, 17, 18)]
+        with mock.patch.object(pf, "_cnbc_chart", return_value=bars):
+            w = pf.get_chart("NVDA", "1w", self.db)
+        self.assertEqual(sorted({pf._ts_day(c["time"]).isoformat() for c in w["candles"]}),
+                         ["2026-12-14", "2026-12-15", "2026-12-16", "2026-12-17", "2026-12-18"])
+        self.assertEqual((w["interval"], self.hm(w["candles"][0]["time"])), ("5min", "12-13 21:00"))
+
+    def test_internal_callers_keep_daily_bars_and_the_page_gets_finer_ones_under_their_own_key(self):
+        import sqlite3
+        today = pf.datetime.now(pf.US_EAST).date()
+        daily = [self.bar(pf.date.fromordinal(today.toordinal() - k).strftime("%Y%m%d") + "000000", 100 + k) for k in (3, 2)]
+        half_hours = [self.bar("20261218093000", 1), self.bar("20261218100000", 2)]
+        with mock.patch.object(pf, "_regular_started", return_value=False), \
+             mock.patch.object(pf, "_cnbc_chart", side_effect=lambda s, span: {"1Y": daily}.get(span, [])), \
+             mock.patch.object(pf, "_cnbc_bars", side_effect=lambda s, iv, a, b: half_hours if iv == "30M" else []):
+            internal = pf.get_chart("NVDA", "1m", self.db)
+            page = pf.get_chart("NVDA", "1m", self.db, interval="30min")
+        self.assertEqual(internal["interval"], "1d")
+        self.assertEqual([c["close"] for c in internal["candles"]], [103, 102])
+        self.assertEqual((page["interval"], len(page["candles"])), ("30min", 2))
+        conn = sqlite3.connect(self.db)
+        self.assertEqual({r[0] for r in conn.execute("SELECT range FROM charts")}, {"1m", "1m@30min"})
+        conn.close()
+        with self.assertRaises(ValueError):
+            pf.get_chart("NVDA", "6m", self.db, interval="1h")      # CNBC keeps hourly bars ~3 months
+
+    def daily_with(self, spans, started):
+        """CNBC answering its quote-page charts from `spans` (asked spans are logged), no dated bars."""
+        self.asked = []
+
+        def chart(symbol, span):
+            self.asked.append(span)
+            return spans[span]
+        from contextlib import ExitStack
+        stack = ExitStack()
+        for patch in (mock.patch.object(pf.us_calendar, "is_trading_day", return_value=True),
+                      mock.patch.object(pf.us_calendar, "early_closes", return_value=frozenset()),   # any day: 16:00
+                      mock.patch.object(pf, "_regular_started", return_value=started),
+                      mock.patch.object(pf, "_cnbc_chart", side_effect=chart),
+                      mock.patch.object(pf, "_cnbc_bars", side_effect=AssertionError("dated bars not needed"))):
+            stack.enter_context(patch)
+        return stack
+
+    def test_todays_daily_candle_comes_from_the_minute_bars_while_it_trades(self):
+        today = pf.datetime.now(pf.US_EAST).date()
+        d1, d2 = (pf.date.fromordinal(today.toordinal() - k) for k in (2, 1))
+        ymd = lambda d: d.strftime("%Y%m%d")  # noqa: E731
+        daily = [self.bar(ymd(d1) + "000000", 100), self.bar(ymd(d2) + "000000", 101)]
+        minutes = [self.bar(ymd(today) + "080000", 60),               # pre-market: not in the daily candle
+                   self.bar(ymd(today) + "093000", 102), self.bar(ymd(today) + "155900", 104, volume=5),
+                   self.bar(ymd(today) + "160000", 103, volume=9e8)]  # the closing cross, after hours
+        p = self.daily_with({"1Y": daily, "1D": minutes}, started=True)
+        with p:
+            out = pf.get_chart("NVDA", "6m", self.db)
+        last = out["candles"][-1]
+        self.assertEqual(len(out["candles"]), 3)
+        self.assertEqual((last["time"], last["open"], last["high"], last["low"], last["close"], last["volume"], last.get("partial")),
+                         (today.isoformat(), 102, 105, 101, 104, 15.0, True))
+        self.assertEqual(sorted(self.asked), ["1D", "1Y"])          # yesterday's row is there: no 5D
+
+    def test_a_finished_day_the_daily_rows_lack_comes_from_the_5_minute_bars_without_the_closing_cross(self):
+        today = pf.datetime.now(pf.US_EAST).date()
+        d1, d2 = (pf.date.fromordinal(today.toordinal() - k) for k in (2, 1))
+        ymd = lambda d: d.strftime("%Y%m%d")  # noqa: E731
+        daily = [self.bar(ymd(d1) + "000000", 100)]
+        five = [self.bar(ymd(d2) + "093200", 101), self.bar(ymd(d2) + "155700", 103, volume=2.5e8)]
+        p = self.daily_with({"1Y": daily, "1D": [], "5D": five}, started=False)
+        with p:
+            out = pf.get_chart("NVDA", "3m", self.db)
+        self.assertEqual([c["time"] for c in out["candles"]], [d1.isoformat(), d2.isoformat()])
+        self.assertEqual((out["candles"][-1]["close"], out["candles"][-1]["volume"]), (103, 10.0))
+        self.assertNotIn("partial", out["candles"][-1])
+
+    def test_an_expired_chart_comes_back_at_once_and_refreshes_behind_it(self):
+        import threading
+        with mock.patch.object(pf, "_cnbc_chart", return_value=[self.bar("20261218093000", 1)]):
+            pf.get_chart("NVDA", "1d", self.db, interval="1min")
+        self.expire()
+        gate = threading.Event()
+        newer = {"symbol": "NVDA", "range": "1d", "interval": "1min", "source": "cnbc",
+                 "candles": [{"time": 1, "open": 9, "high": 9, "low": 9, "close": 9, "volume": 1}]}
+        with mock.patch.object(pf, "_build_chart", side_effect=lambda *a, **k: gate.wait(5) and newer) as build:
+            out = pf.get_chart("NVDA", "1d", self.db, interval="1min", stale_ok=True)
+            again = pf.get_chart("NVDA", "1d", self.db, interval="1min", stale_ok=True)
+            gate.set()
+            self.wait_for_refreshes()
+            fresh = pf.get_chart("NVDA", "1d", self.db, interval="1min", stale_ok=True)
+        self.assertEqual((out["stale"], out["refreshing"], out["candles"][0]["close"]), (True, True, 1))
+        self.assertTrue(again["refreshing"])
+        self.assertEqual(build.call_count, 1)                     # one refresh per chart at a time
+        self.assertEqual((fresh.get("stale"), fresh["candles"][0]["close"]), (None, 9))
+
+    def test_internal_callers_wait_for_a_fresh_chart_and_a_failed_refresh_is_not_retried_at_once(self):
+        with mock.patch.object(pf, "_cnbc_chart", return_value=[self.bar("20261218093000", 1)]):
+            pf.get_chart("NVDA", "1d", self.db)
+        self.expire()
+        with mock.patch.object(pf, "_cnbc_chart", return_value=[self.bar("20261218093000", 7)]):
+            self.assertEqual(pf.get_chart("NVDA", "1d", self.db)["candles"][0]["close"], 7)
+        self.expire()
+        with mock.patch.object(pf, "_build_chart", side_effect=ValueError("No chart data")) as build:
+            first = pf.get_chart("NVDA", "1d", self.db, stale_ok=True)
+            self.wait_for_refreshes()
+            second = pf.get_chart("NVDA", "1d", self.db, stale_ok=True)
+        self.assertEqual((first["refreshing"], second["refreshing"], build.call_count), (True, False, 1))
+        self.assertEqual(second["candles"][0]["close"], 7)
