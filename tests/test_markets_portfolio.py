@@ -11,8 +11,25 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from markets import budget_link  # noqa: E402
 from markets import portfolio as pf  # noqa: E402
 
+from markets import session_volume as sv  # noqa: E402
+
 REAL_FETCH_QUOTE = pf.fetch_quote
 REAL_FETCH_CNBC = pf.fetch_quotes_cnbc
+_SV_TMP = tempfile.TemporaryDirectory()
+_SV_PATCHES = [mock.patch.object(sv, "SERIES_DIR", Path(_SV_TMP.name) / "series"),
+               mock.patch.object(sv, "FILE", Path(_SV_TMP.name) / "session_volume.json")]
+
+
+def setUpModule():
+    """Charts read the extended-hours volume readings (session_volume): never the live ones in tests."""
+    for p in _SV_PATCHES:
+        p.start()
+
+
+def tearDownModule():
+    for p in _SV_PATCHES:
+        p.stop()
+    _SV_TMP.cleanup()
 
 
 def fake_quote(symbol, asset_class=None, known_prev_close=None):
@@ -1004,3 +1021,79 @@ class ChartIntervalsAndRefreshTest(unittest.TestCase):
             second = pf.get_chart("NVDA", "1d", self.db, stale_ok=True)
         self.assertEqual((first["refreshing"], second["refreshing"], build.call_count), (True, False, 1))
         self.assertEqual(second["candles"][0]["close"], 7)
+
+    def test_extended_hours_volume_comes_from_the_quotes_readings(self):
+        """2026-12-21: CNBC's after-hours minute bars carry junk prints, its overnight and pre-market bars
+        undercount; where the quote's per-minute readings cover a bar its volume comes from them, and an
+        after-hours bar they do not cover has no volume."""
+        from datetime import date, datetime, timezone
+
+        def et(hm, sec=0, d=date(2026, 12, 18)):
+            h, m = divmod(hm, 100)
+            return int(datetime(d.year, d.month, d.day, h, m, sec, tzinfo=timezone.utc).timestamp())
+        sv.SERIES_DIR.mkdir(parents=True, exist_ok=True)
+        with (sv.SERIES_DIR / "2026-12-18.jsonl").open("w") as f:
+            for t, session, n in ((et(900, 20), "pre", 1000), (et(901, 20), "pre", 1300),
+                                  (et(1600, 20), "post", 50), (et(1601, 20), "post", 80), (et(1602, 20), "post", 95)):
+                f.write(json.dumps({"et": t, "session": session, "v": {"NVDA": n}}) + "\n")
+        bars = [self.bar("20261218090000", 1, 7), self.bar("20261218093000", 2, 500),
+                self.bar("20261218160000", 3, 236_079_239), self.bar("20261218160100", 4, 16_723_044),
+                self.bar("20261218160500", 5, 9_954)]
+        with mock.patch.object(pf, "_cnbc_chart", return_value=bars), \
+             mock.patch.object(pf, "_cnbc_bars", side_effect=AssertionError("dated bars not needed")):
+            out = pf.get_chart("NVDA", "1d", self.db, interval="1min")
+        # a difference goes to the minute around its middle: 09:00:20-09:01:20 to 09:00, 16:00:20-16:01:20
+        # (and the 20 s from the 16:00 opening) to 16:00; 16:05 is past the last reading
+        self.assertEqual([c["volume"] for c in out["candles"]], [300, 500, 80, 15, None])
+        self.assertTrue(out["post_volume_unknown"])
+        self.assertEqual(out["session_volume"], {"post": 95})
+        # a pre-market hour running into the regular session keeps CNBC's figure
+        hour = [{"time": et(900), "session": "pre", "volume": 7}, {"time": et(1600), "session": "post", "volume": 9}]
+        self.assertTrue(pf._extended_volume("NVDA", hour, 60))
+        self.assertEqual([c["volume"] for c in hour], [7, None])        # the readings stop at 16:02
+
+    def test_an_error_reply_kept_by_cnbcs_cache_is_asked_again_past_the_cache(self):
+        """2026-12-22: at the open CNBC's cache kept "503 Backend fetch failed" for a minute."""
+        err = {"status": "ERROR", "statusMessage": "Error in getting bars ... 503 Backend fetch failed"}
+        good = {"barData": {"priceBars": [{"tradeTime": "20261218093000", "open": 1, "high": 2, "low": 1,
+                                           "close": 2, "volume": 5}]}}
+        with mock.patch.object(pf, "_get_json", side_effect=[err, good]) as get:
+            bars = pf._cnbc_chart("NVDA", "1D")
+        self.assertEqual([b["t"] for b in bars], ["20261218093000"])
+        first, second = (c.args[0] for c in get.call_args_list)
+        self.assertNotIn("&_=", first)
+        self.assertTrue(second.startswith(first + "&_="))
+        with mock.patch.object(pf, "_get_json", return_value=good) as get:
+            pf._cnbc_chart("NVDA", "1D")
+        self.assertEqual(get.call_count, 1)                       # a good reply is not asked again
+
+    def test_a_prefetch_refresh_is_skipped_while_its_slot_is_taken_and_never_holds_up_the_page(self):
+        import threading
+        import time
+        with mock.patch.object(pf, "_cnbc_chart", return_value=[self.bar("20261218093000", 1)]):
+            pf.get_chart("NVDA", "1d", self.db)
+            pf.get_chart("NVDA", "1w", self.db)
+        self.expire()
+        gate, built = threading.Event(), []
+        self.addCleanup(gate.set)
+
+        def build(symbol, rng, interval, path=None):
+            built.append(rng)
+            if rng == "1w":
+                gate.wait(5)
+            return {"symbol": symbol, "range": rng, "interval": interval, "candles": [{"time": 1, "close": 9}]}
+        with mock.patch.object(pf, "_build_chart", side_effect=build):
+            ahead = pf.get_chart("NVDA", "1w", self.db, stale_ok=True, prefetch=True)    # holds the prefetch slot
+            skipped = pf.get_chart("NVDA", "1d", self.db, stale_ok=True, prefetch=True)  # slot taken: not queued
+            page = pf.get_chart("NVDA", "1d", self.db, stale_ok=True)                   # the chart looked at
+            for _ in range(250):
+                if not any(k[1] == "1d" for k in pf._chart_refreshing):
+                    break
+                time.sleep(0.02)
+            fresh = pf.get_chart("NVDA", "1d", self.db, stale_ok=True)
+            gate.set()
+            self.wait_for_refreshes()
+        self.assertEqual((ahead["refreshing"], skipped["refreshing"], page["refreshing"]), (True, False, True))
+        self.assertEqual((fresh.get("stale"), fresh["candles"][0]["close"]), (None, 9))  # while 1w still waited
+        self.assertEqual(built, ["1w", "1d"])
+

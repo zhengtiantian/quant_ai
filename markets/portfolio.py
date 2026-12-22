@@ -1569,7 +1569,15 @@ CNBC_CHART_DAILY_DAYS = 366     # 1Y.json reaches back two years; ranges up to a
 
 
 def _cnbc_chart(symbol: str, span: str) -> List[Dict[str, Any]]:
-    return _parse_cnbc_bars(_get_json(CNBC_CHART_URL.format(span=span, sym=urllib.parse.quote(symbol))))
+    """Bars of one of CNBC's quote-page charts. Its cache keeps an error reply for a minute (X-TTL 60): at
+    the open on 2026-12-22 several symbols got "503 Backend fetch failed" over and over, and the slow
+    dated bars behind it held charts up for tens of seconds. A reply without bars is asked once more with
+    a query of its own, which passes the cache and reaches CNBC itself (0.4-3.5 s then)."""
+    url = CNBC_CHART_URL.format(span=span, sym=urllib.parse.quote(symbol))
+    bars = _parse_cnbc_bars(_get_json(url))
+    if not bars:
+        bars = _parse_cnbc_bars(_get_json(f"{url}&_={time.time_ns() // 1_000_000}"))
+    return bars
 
 
 def _as_candles(bars: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -1608,6 +1616,44 @@ def _fold(candles: List[Dict[str, Any]], minutes: int) -> List[Dict[str, Any]]:
         else:
             out.append({**c, "time": b})
     return out
+
+
+def _extended_volume(symbol: str, candles: List[Dict[str, Any]], minutes: int) -> bool:
+    """Real overnight / pre-market / after-hours volume (2026-12-21). CNBC's bars undercount the overnight
+    session and pre-market (a half to a third of its quote) and carry junk prints after hours (one
+    large-cap's after-hours minutes added up to 2.7B shares against 3.8M in its quote, near-multiples of
+    one odd figure, with the real trades inside them). So a bar of an extended session takes its volume
+    from the quote's per-minute readings (session_volume.minute_volumes) where they cover the whole bar
+    (or it is the bar still trading); an after-hours bar they do not cover gets volume None (unknown,
+    not drawn). A pre-market bar running
+    into the regular session keeps CNBC's figure. Returns whether any after-hours volume is unknown."""
+    from . import session_volume
+    step, by_day, unknown = minutes * 60, {}, False
+    now_et = session_volume._et_epoch(time.time())
+    for c in candles:
+        s = c.get("session")
+        if s not in ("overnight", "pre", "post"):
+            continue
+        day = _ts_day(c["time"])
+        if day not in by_day:
+            try:
+                by_day[day] = session_volume.minute_volumes(symbol, day)
+            except Exception:  # noqa: BLE001 - no readings: as if none were taken
+                by_day[day] = {}
+            bounds = {x["session"]: x for x in _day_axis(day)["sessions"]}
+            by_day[day]["_ends"] = {"am": bounds["pre"]["end"], "post": bounds["post"]["end"]}
+        counter = "post" if s == "post" else "am"
+        series, end = by_day[day].get(counter), by_day[day]["_ends"][counter]
+        if counter == "am" and c["time"] + step > end:
+            continue
+        bar_end = min(c["time"] + step, end)
+        # known when the readings cover the whole bar, or it is the bar still trading
+        if series and series["start"] <= c["time"] <= series["end"] and (
+                bar_end <= series["end"] + 60 or now_et - series["end"] < 180):
+            c["volume"] = round(session_volume.window_volume(series, c["time"], bar_end))
+        elif counter == "post":
+            c["volume"], unknown = None, True
+    return unknown
 
 
 def _latest_day(candles: List[Dict[str, Any]]) -> tuple:
@@ -1762,6 +1808,12 @@ def _build_chart(symbol: str, rng: str, interval: str, path: Optional[Path] = No
                 continue
             day = intraday.pop("day", None) or _ts_day(intraday["candles"][-1]["time"])
             result = {**base, "source": source, **intraday, "axis": _day_axis(day)}
+            result["post_volume_unknown"] = _extended_volume(symbol, result["candles"], INTERVAL_MINUTES[interval])
+            try:
+                from . import session_volume
+                result["session_volume"] = session_volume.session_totals(symbol, day)
+            except Exception:  # noqa: BLE001
+                result["session_volume"] = {}
             ref = ref_prices([symbol], path=path).get(symbol)
             if ref:   # the baseline is the previous after-hours end, as the day's move
                 result["close_prev"], result["prev_close"], result["ref_basis"] = result.get("prev_close"), ref["ref_price"], "post_close"
@@ -1770,7 +1822,8 @@ def _build_chart(symbol: str, rng: str, interval: str, path: Optional[Path] = No
         try:
             candles = _multi_day_cnbc(symbol, rng, interval)
             if candles:
-                return {**base, "source": "cnbc", "candles": candles}
+                unknown = _extended_volume(symbol, candles, INTERVAL_MINUTES[interval])
+                return {**base, "source": "cnbc", "candles": candles, "post_volume_unknown": unknown}
         except Exception as e:  # noqa: BLE001
             last_err = e
     else:
@@ -1838,29 +1891,47 @@ def _store_chart(symbol: str, key: str, result: Dict[str, Any], path: Optional[P
 # The page gets an expired chart at once and a refresh starts behind it (2026-12-21): opening a chart had
 # waited on two CNBC requests, 3-6 s each now and then. One refresh per chart at a time, at most
 # CHART_REFRESH_SLOTS together (markets.db write lock); a failed one is not retried for CHART_RETRY_SECONDS.
+# The page also fetches a stock's other ranges ahead (prefetch); since 2026-12-22 their refreshes have a
+# slot of their own and are skipped, not queued, while it is taken: queued behind them (several stocks
+# opened in a row), the chart being looked at had waited tens of seconds.
 CHART_REFRESH_SLOTS = 2
+CHART_PREFETCH_SLOTS = 1
 CHART_RETRY_SECONDS = 60
 _chart_refresh_lock = threading.Lock()
 _chart_refresh_slots = threading.BoundedSemaphore(CHART_REFRESH_SLOTS)
+_chart_prefetch_slots = threading.BoundedSemaphore(CHART_PREFETCH_SLOTS)
 _chart_refreshing: Dict[tuple, float] = {}
 _chart_refresh_failed: Dict[tuple, float] = {}
 
 
-def _refresh_chart_later(symbol: str, rng: str, interval: str, path: Optional[Path] = None) -> bool:
-    """Start refreshing a stored chart in the background; whether a refresh is now under way."""
+def _refresh_chart_later(symbol: str, rng: str, interval: str, path: Optional[Path] = None,
+                         prefetch: bool = False) -> bool:
+    """Start refreshing a stored chart in the background; whether a refresh is now under way. A prefetch
+    refresh starts only while the prefetch slot is free."""
     k = (symbol, rng, interval, str(path))
     with _chart_refresh_lock:
         if k in _chart_refreshing:
             return True
         if time.time() - _chart_refresh_failed.get(k, 0.0) < CHART_RETRY_SECONDS:
             return False
+        if prefetch and not _chart_prefetch_slots.acquire(blocking=False):
+            return False
         _chart_refreshing[k] = time.time()
+
+    def build_and_store() -> None:
+        _store_chart(symbol, _chart_key(rng, interval), _build_chart(symbol, rng, interval, path), path)
 
     def run() -> None:
         ok = False
         try:
-            with _chart_refresh_slots:
-                _store_chart(symbol, _chart_key(rng, interval), _build_chart(symbol, rng, interval, path), path)
+            if prefetch:
+                try:
+                    build_and_store()
+                finally:
+                    _chart_prefetch_slots.release()
+            else:
+                with _chart_refresh_slots:
+                    build_and_store()
             ok = True
         except Exception as e:  # noqa: BLE001
             print(f"[portfolio] chart refresh failed for {symbol} ({rng}, {interval}): {e}")
@@ -1876,10 +1947,10 @@ def _refresh_chart_later(symbol: str, rng: str, interval: str, path: Optional[Pa
 
 
 def get_chart(symbol: str, rng: str = "1d", path: Optional[Path] = None, interval: Optional[str] = None,
-              stale_ok: bool = False) -> Dict[str, Any]:
+              stale_ok: bool = False, prefetch: bool = False) -> Dict[str, Any]:
     """A chart for one range, from the cache while it is fresh. With stale_ok (the page) an expired one
     comes back at once, marked refreshing while a background refresh brings it up to date; otherwise
-    the caller waits for the new one."""
+    the caller waits for the new one. prefetch: the page fetching a range ahead (see CHART_PREFETCH_SLOTS)."""
     symbol = re.sub(r"\s+", "", str(symbol or "")).upper()
     if rng not in CHART_RANGES:
         raise ValueError(f"unknown range {rng!r}")
@@ -1898,7 +1969,7 @@ def get_chart(symbol: str, rng: str = "1d", path: Optional[Path] = None, interva
         return {**json.loads(row["data"]), "cached": True}
     if row and stale_ok:
         return {**json.loads(row["data"]), "cached": True, "stale": True,
-                "refreshing": _refresh_chart_later(symbol, rng, interval, path)}
+                "refreshing": _refresh_chart_later(symbol, rng, interval, path, prefetch=prefetch)}
     try:
         result = _build_chart(symbol, rng, interval, path)
     except ValueError:

@@ -124,5 +124,85 @@ class PollTests(unittest.TestCase):
             self.assertTrue(sv.load(path)["final"])
 
 
+
+def et(day, hm, sec=0):
+    """ET wall-clock time encoded as UTC epoch seconds, like the chart bars."""
+    from datetime import datetime, timezone
+    h, m = divmod(hm, 100)
+    return int(datetime(day.year, day.month, day.day, h, m, sec, tzinfo=timezone.utc).timestamp())
+
+
+class SeriesTests(unittest.TestCase):
+    """2026-12-21: every poll outside the regular session is kept per minute, so the chart can draw real
+    extended-hours volume (CNBC's after-hours minute bars carry junk prints)."""
+    D = date(2026, 12, 21)
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+
+    def write(self, lines):
+        import json
+        with (self.dir / f"{self.D.isoformat()}.jsonl").open("a") as f:
+            for t, session, v in lines:
+                f.write(json.dumps({"et": t, "session": session, "v": v}) + "\n")
+
+    def test_record_keeps_the_sessions_figure_and_0_for_a_stock_with_none_yet(self):
+        parsed = {"NVDA": {"overnight": None, "pre": None, "regular": 5e7, "post": 3e6},
+                  "ABC": {"overnight": None, "pre": None, "regular": 4e7, "post": None}}
+        sv.record(parsed, "2026-12-21", "post", 1_800_000_000, self.dir)
+        sv.record(parsed, "2026-12-21", "regular", 1_800_000_060, self.dir)      # not kept
+        sv.record(parsed, "2026-12-21", "closed", 1_800_000_120, self.dir)       # the after-20:00 pass
+        rows = [__import__("json").loads(x) for x in (self.dir / "2026-12-21.jsonl").read_text().splitlines()]
+        self.assertEqual([(r["session"], r["v"]) for r in rows],
+                         [("post", {"NVDA": 3e6, "ABC": 0.0}), ("closed", {"NVDA": 3e6, "ABC": 0.0})])
+
+    def test_minutes_come_from_the_difference_between_readings(self):
+        d = self.D
+        self.write([(et(d, 1600, 30), "post", {"NVDA": 100}), (et(d, 1601, 30), "post", {"NVDA": 400}),
+                    (et(d, 1602, 30), "post", {"NVDA": 400}),
+                    (et(d, 1605, 30), "post", {"NVDA": 1000}),     # three minutes missed: shared by overlap
+                    (et(d, 1606), "post", {"NVDA": 900}),           # a stale answer, skipped
+                    (et(d, 1606, 30), "post", {"NVDA": 1100})])
+        post = sv.minute_volumes("nvda", d, self.dir)["post"]
+        got = {(m - et(d, 1600)) // 60: round(n) for m, n in post["minutes"]}
+        self.assertEqual(got, {0: 100, 1: 300, 2: 100, 3: 200, 4: 200, 5: 100, 6: 100})
+        self.assertEqual((post["start"], post["end"], post["last"]), (et(d, 1600), et(d, 1606, 30), 1100))
+        self.assertEqual(sv.window_volume(post, et(d, 1600), et(d, 1605)), 900)
+
+    def test_a_first_reading_late_in_the_session_is_only_a_starting_point(self):
+        d = self.D
+        self.write([(et(d, 1836, 50), "post", {"NVDA": 3_900_000}), (et(d, 1837, 50), "post", {"NVDA": 3_906_000})])
+        post = sv.minute_volumes("NVDA", d, self.dir)["post"]
+        self.assertEqual(post["start"], et(d, 1837))
+        self.assertEqual(post["minutes"], [[et(d, 1837), 6000.0]])
+
+    def test_the_morning_counter_runs_from_the_night_into_pre_market(self):
+        d, eve = self.D, date(2026, 12, 20)
+        self.write([(et(eve, 2100, 20), "overnight", {"NVDA": 0}), (et(eve, 2101, 20), "overnight", {"NVDA": 500}),
+                    (et(d, 359, 20), "overnight", {"NVDA": 2000}), (et(d, 400, 20), "pre", {"NVDA": 2600}),
+                    (et(d, 929, 20), "pre", {"NVDA": 9000})])
+        am = sv.minute_volumes("NVDA", d, self.dir)["am"]
+        self.assertEqual(am["start"], et(eve, 2100))
+        # the minute around 04:00 (03:59:20 to 04:00:20) goes to 03:59 by its middle; the totals split at 04:00
+        self.assertAlmostEqual(sv.window_volume(am, et(d, 400), et(d, 930)), 6400)
+        self.assertAlmostEqual(sv.window_volume(am, et(eve, 2100), et(d, 930)), 9000)
+        with mock.patch.object(sv, "FILE", self.dir / "none.json"):
+            self.assertEqual(sv.session_totals("NVDA", d, self.dir), {"overnight": 2000, "pre": 7000})
+
+    def test_after_hours_falls_back_to_the_stored_day_and_regular_comes_from_it(self):
+        path = self.dir / "sv.json"
+        sv._save({"day": "2026-12-21", "symbols": {"NVDA": {"post": 3e6, "regular": 5e7}}}, path)
+        self.assertEqual(sv.session_totals("NVDA", self.D, self.dir, path=path), {"post": 3e6, "regular": 5e7})
+        self.assertEqual(sv.session_totals("NVDA", date(2026, 12, 18), self.dir, path=path), {})
+
+    def test_poll_appends_to_the_series(self):
+        with mock.patch.object(sv.pf, "trading_day", return_value=date(2026, 12, 4)), \
+                mock.patch.object(sv.pf, "session_now", return_value="pre"):
+            sv.poll(["NVDA"], fetch=lambda syms: {"NVDA": row()}, path=self.dir / "sv.json", series_dir=self.dir)
+        self.assertIn('"NVDA": 6910051.0', (self.dir / f"{DAY}.jsonl").read_text())
+
+
 if __name__ == "__main__":
     unittest.main()
