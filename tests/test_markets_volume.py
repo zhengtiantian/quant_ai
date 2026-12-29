@@ -110,21 +110,23 @@ class CommodityIndexTests(unittest.TestCase):
 
     def test_gold_bitcoin_and_brent_are_added_once(self):
         shown = global_markets._index_symbols(self.db)
-        self.assertEqual(shown[-3:], ["@GC.1", "BTC.CB=", "@LCO.1"])
+        self.assertEqual(shown[-5:], ["@GC.1", "BTC.CB=", "@LCO.1", "EURCNY=", "EUR="])   # then the euro rates
         global_markets.set_index("BTC.CB=", False, self.db)        # removed by the user: it stays removed
-        self.assertNotIn("BTC.CB=", global_markets._index_symbols(self.db))
+        global_markets.set_index("EUR=", False, self.db)
+        self.assertFalse({"BTC.CB=", "EUR="} & set(global_markets._index_symbols(self.db)))
         self.assertIn("@CL.1", {s for s, _, _ in global_markets.INDEX_CATALOG})   # WTI: in the catalog, not shown
 
     def test_a_saved_list_keeps_its_order(self):
         global_markets._index_symbols(self.db)
         conn = pf._conn(self.db)
         conn.execute("DELETE FROM index_watch_added")
-        conn.execute("DELETE FROM index_watch WHERE symbol IN ('@GC.1', 'BTC.CB=', '@LCO.1')")
+        conn.execute("DELETE FROM index_watch WHERE symbol IN ('@GC.1', 'BTC.CB=', '@LCO.1', 'EURCNY=', 'EUR=')")
         conn.commit()
         conn.close()
         shown = global_markets._index_symbols(self.db)
         self.assertEqual(shown[:5], global_markets.INDEX_DEFAULT)
-        self.assertEqual(shown[5:], ["@GC.1", "BTC.CB=", "@LCO.1"])
+        # each one-off addition is appended once, in order: the commodities (2026-11-21), the euro rates (2026-12-29)
+        self.assertEqual(shown[5:], ["@GC.1", "BTC.CB=", "@LCO.1", "EURCNY=", "EUR="])
 
 
 if __name__ == "__main__":

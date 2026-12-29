@@ -6,7 +6,7 @@ import json
 import threading
 import time
 import urllib.parse
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from zoneinfo import ZoneInfo
@@ -400,10 +400,12 @@ INDEX_CATALOG = [
     ("@GC.1", "Gold ($/oz, futures)", "Commodities & crypto"), ("BTC.CB=", "Bitcoin ($)", "Commodities & crypto"),
     ("@LCO.1", "Brent crude ($/bbl, international)", "Commodities & crypto"),
     ("@CL.1", "WTI crude ($/bbl, US)", "Commodities & crypto"), ("@SI.1", "Silver ($/oz, futures)", "Commodities & crypto"),
+    # 2026-12-29, the user's request: the euro against the yuan and the dollar (CNBC spot rates, round the clock)
+    ("EURCNY=", "EUR/CNY", "Currencies"), ("EUR=", "EUR/USD", "Currencies"),
 ]
 INDEX_DEFAULT = [".SPX", ".IXIC", ".SOX", "QQQ", "SPY"]
 # Added to the shown list once, for a list saved before they were in the catalog; removing one later sticks.
-INDEX_ADDED = {"commodities-2026-11-21": ["@GC.1", "BTC.CB=", "@LCO.1"]}
+INDEX_ADDED = {"commodities-2026-11-21": ["@GC.1", "BTC.CB=", "@LCO.1"], "fx-2026-12-29": ["EURCNY=", "EUR="]}
 _INDEX_NAMES = {s: (n, g) for s, n, g in INDEX_CATALOG}
 
 
@@ -461,6 +463,86 @@ def set_index(symbol: str, shown: bool, path: Optional[Path] = None) -> Dict[str
     finally:
         conn.close()
     return indices_state(path)
+
+
+# ---------------------------------------------------------------- index charts (2026-12-29)
+# A row of the indices module opens its chart (asked for the euro rates). Currencies trade round the clock, so
+# these charts leave out the stock chart's US sessions, volume and trading calendar: CNBC's quote-page bars,
+# cut back from the latest bar. range: (CNBC span, days kept or None for all, intraday). Measured 2026-12-29:
+# 1D gives 1-minute bars of the last day or two, 5D 5-minute bars of about nine days, 1Y two years of daily
+# bars, 5Y ten years of weekly bars and ALL monthly bars since 1980 (EUR/USD) or 2002 (EUR/CNY).
+INDEX_CHART_RANGES = {"1d": ("1D", 1, True), "1w": ("5D", 7, True), "1m": ("1Y", 31, False), "3m": ("1Y", 92, False),
+                      "6m": ("1Y", 183, False), "1y": ("1Y", 366, False), "5y": ("5Y", 1830, False),
+                      "max": ("ALL", None, False)}
+INDEX_CHART_TTL = {True: 60.0, False: 600.0}
+_ET = ZoneInfo("America/New_York")        # CNBC's bar times are US-Eastern wall clock
+_index_chart_cache: Dict[tuple, tuple] = {}
+_index_chart_lock = threading.Lock()
+
+
+def index_decimals(symbol: str) -> int:
+    return 4 if _INDEX_NAMES.get(symbol, ("", ""))[1] == "Currencies" else 2
+
+
+def _index_bars(sym: str, span: str, intraday: bool) -> List[Dict[str, Any]]:
+    """CNBC chart bars from a short in-process cache; a failed fetch falls back to the last good one."""
+    now = time.time()
+    with _index_chart_lock:
+        hit = _index_chart_cache.get((sym, span))
+    if hit and now - hit[0] < INDEX_CHART_TTL[intraday]:
+        return hit[1]
+    try:
+        bars = pf._cnbc_chart(sym, span)
+    except Exception:  # noqa: BLE001
+        if hit:
+            return hit[1]
+        raise
+    if not bars:
+        return hit[1] if hit else []
+    bars = sorted(bars, key=lambda b: b["t"])
+    with _index_chart_lock:
+        _index_chart_cache[(sym, span)] = (now, bars)
+    return bars
+
+
+def index_chart(symbol: str, rng: str = "1m") -> Dict[str, Any]:
+    """One catalog symbol's closes over a range: points [{t, c}], t epoch seconds (intraday) or YYYY-MM-DD."""
+    sym = str(symbol or "").strip().upper()
+    if sym not in _INDEX_NAMES:
+        raise ValueError(f"{symbol} is not in the index catalog")
+    rng = str(rng or "").strip().lower()
+    if rng not in INDEX_CHART_RANGES:
+        raise ValueError(f"unknown range {rng!r}; use one of {', '.join(INDEX_CHART_RANGES)}")
+    span, days, intraday = INDEX_CHART_RANGES[rng]
+    points: List[Dict[str, Any]] = []
+    for b in _index_bars(sym, span, intraday):
+        t = datetime.strptime(b["t"], "%Y%m%d%H%M%S")
+        points.append({"t": int(t.replace(tzinfo=_ET).timestamp()) if intraday else t.date().isoformat(), "c": b["close"]})
+    if not intraday and points:
+        # Weekly / monthly bars end a week or a month back and daily bars yesterday: finish with the latest
+        # daily close, then with today's latest price, so the chart ends where the module's quote is.
+        for tail_span, tail_intraday in ((("1Y", False),) if span in ("5Y", "ALL") else ()) + (("1D", True),):
+            try:
+                tail = _index_bars(sym, tail_span, tail_intraday)
+            except Exception:  # noqa: BLE001
+                tail = []
+            if tail:
+                t_day = datetime.strptime(tail[-1]["t"], "%Y%m%d%H%M%S").date().isoformat()
+                if t_day > points[-1]["t"]:
+                    points.append({"t": t_day, "c": tail[-1]["close"]})
+    if points and days:
+        if intraday:
+            cut_t = points[-1]["t"] - days * 86400
+            points = [p for p in points if p["t"] > cut_t]
+        else:
+            cut_d = (date.fromisoformat(points[-1]["t"]) - timedelta(days=days)).isoformat()
+            points = [p for p in points if p["t"] > cut_d]
+    name, group = _INDEX_NAMES[sym]
+    first, last = (points[0]["c"], points[-1]["c"]) if points else (None, None)
+    change = round(last - first, 6) if points else None
+    return {"symbol": sym, "name": name, "group": group, "range": rng, "intraday": intraday,
+            "decimals": index_decimals(sym), "points": points, "first": first, "last": last, "change": change,
+            "change_pct": round(change / first * 100, 2) if points and first else None}
 
 
 def _vs_last_close(q: Dict[str, Any]) -> Dict[str, Any]:

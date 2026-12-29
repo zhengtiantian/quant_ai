@@ -153,3 +153,50 @@ def test_stale_pre_market_quote_is_ignored_in_the_session():
     pre = _vs_last_close({"price": 691.95, "change": 6.67, "change_pct": 0.97, "prev_close": 691.95,
                           "ext_price": 688.64, "ext_type": "PRE_MKT", "market_status": "PRE_MKT"})
     assert pre["price"] == 688.64 and pre["basis"] == "pre-market"
+
+
+def _bar(t, close):
+    return {"t": t, "open": close, "high": close, "low": close, "close": close, "volume": 0.0}
+
+
+def test_index_chart_cuts_each_range_back_from_the_latest_bar():
+    """2026-12-29: the euro rates' charts from CNBC's quote-page bars (ET wall-clock times)."""
+    spans = {
+        "1D": [_bar("20261227170000", 1.0600), _bar("20261228130000", 1.0610), _bar("20261229120000", 1.0633)],
+        "1Y": [_bar("20251230000000", 1.0400), _bar("20261120000000", 1.0500), _bar("20261201000000", 1.0550),
+               _bar("20261228000000", 1.0668)],
+        "ALL": [_bar("19800101000000", 1.1), _bar("20261001000000", 1.05)],
+    }
+    calls = []
+
+    def fake(sym, span):
+        calls.append((sym, span))
+        return list(spans[span])
+
+    pf._index_chart_cache.clear()
+    with mock.patch.object(portfolio, "_cnbc_chart", side_effect=fake):
+        day = pf.index_chart("eur=", "1d")
+        month = pf.index_chart("EUR=", "1m")
+        year = pf.index_chart("EUR=", "1y")
+        full = pf.index_chart("EUR=", "max")
+        pf.index_chart("EUR=", "1d")                                  # cached: no second 1D request
+    pf._index_chart_cache.clear()
+    et = ZoneInfo("America/New_York")
+    assert day["intraday"] and day["decimals"] == 4 and day["group"] == "Currencies"
+    assert [p["t"] for p in day["points"]] == [int(datetime(2026, 12, 28, 13, 0, tzinfo=et).timestamp()),
+                                               int(datetime(2026, 12, 29, 12, 0, tzinfo=et).timestamp())]
+    # daily ranges end with today's latest price (the 1D bars), max first with the latest daily close
+    assert [p["t"] for p in month["points"]] == ["2026-12-01", "2026-12-28", "2026-12-29"]
+    assert month["last"] == 1.0633
+    assert len(year["points"]) == 5 and year["change_pct"] == round((1.0633 - 1.04) / 1.04 * 100, 2)
+    assert [p["t"] for p in full["points"]] == ["1980-01-01", "2026-10-01", "2026-12-28", "2026-12-29"]
+    assert calls.count(("EUR=", "1D")) == 1
+
+
+def test_index_chart_rejects_symbols_outside_the_catalog_and_unknown_ranges():
+    import pytest
+    with pytest.raises(ValueError):
+        pf.index_chart("AAPL", "1m")
+    with pytest.raises(ValueError):
+        pf.index_chart("EUR=", "2y")
+    assert pf.index_decimals(".SPX") == 2 and pf.index_decimals("EURCNY=") == 4

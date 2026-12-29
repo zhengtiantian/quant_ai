@@ -338,6 +338,17 @@ def indices():
         return _error(e, 500)
 
 
+@router.get("/indices/chart")
+def indices_chart(symbol: str, range: str = "1m"):  # noqa: A002 - the query parameter is called range
+    """A catalog index's or currency's closes over 1d, 1w, 1m, 3m, 6m, 1y, 5y or max (CNBC quote-page bars)."""
+    try:
+        return {"status": "success", **global_markets.index_chart(symbol, range)}
+    except ValueError as e:
+        return _error(e, 400)
+    except Exception as e:  # noqa: BLE001
+        return _error(e, 502)
+
+
 @router.post("/indices")
 def indices_set(body: Dict[str, Any]):
     """{"symbol": ".SOX", "shown": true|false}: show or hide one catalog index on the Holdings page."""
