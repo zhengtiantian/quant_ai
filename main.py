@@ -194,9 +194,6 @@ if MARKETS_ENABLED:
     # Institutions and well-known investors (13F, 13D/G, Form 4, short interest, news), its own router
     from markets.institutions_api import router as institutions_router
     app.include_router(institutions_router)
-    # Stock Watch: amazon.de availability, written by the separate stock_watch project
-    from stock_watch_api import router as stock_watch_router
-    app.include_router(stock_watch_router)
 
 
 @app.get("/health")
